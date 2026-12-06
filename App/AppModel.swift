@@ -66,7 +66,7 @@ final class AppModel {
     /// the user's choice, so the first saved server won't override it.
     var launchAtLogin: Bool {
         didSet {
-            guard !syncingLaunchAtLogin else { return }
+            guard !syncingLaunchAtLogin, !isDemo else { return }
             if !applyingAutomaticLaunchAtLogin { defaults.set(true, forKey: Key.launchAtLoginUserSet) }
             applyLaunchAtLogin(launchAtLogin)
         }
@@ -81,6 +81,9 @@ final class AppModel {
     }
 
     @ObservationIgnored private let defaults: UserDefaults
+    /// Debug screenshots: made-up servers, a throwaway store, and no reads of this Mac's network,
+    /// login item or notification state.
+    @ObservationIgnored let isDemo: Bool
     @ObservationIgnored private let store: ServerStore
     @ObservationIgnored private let engine: Engine
     @ObservationIgnored private let notifier = Notifier()
@@ -94,8 +97,9 @@ final class AppModel {
     @ObservationIgnored private var streamTasks: [Task<Void, Never>] = []
 
     /// `startEngine: false` builds the model without running the engine (debug snapshots).
-    init(defaults: UserDefaults = .standard, startEngine: Bool = true) {
+    init(defaults: UserDefaults = .standard, startEngine: Bool = true, demo: Bool = false) {
         self.defaults = defaults
+        isDemo = demo
         defaults.register(defaults: [
             Key.autoReconnect: true, Key.launchAtLogin: false, Key.launchAtLoginUserSet: false,
             Key.notifyOnSwitch: true, Key.notifyOnLoss: true, Key.notifyOnAuthFailure: true,
@@ -108,8 +112,14 @@ final class AppModel {
         notifyOnLoss = defaults.bool(forKey: Key.notifyOnLoss)
         notifyOnAuthFailure = defaults.bool(forKey: Key.notifyOnAuthFailure)
 
-        store = ServerStore(fileURL: ServerStore.defaultURL)
-        servers = (try? store.load()) ?? []  // the Engine logs a load failure
+        if demo {
+            store = ServerStore(fileURL: FileManager.default.temporaryDirectory
+                .appendingPathComponent("LanLatchDemo-\(UUID().uuidString)").appendingPathComponent("servers.json"))
+            servers = []
+        } else {
+            store = ServerStore(fileURL: ServerStore.defaultURL)
+            servers = (try? store.load()) ?? []  // the Engine logs a load failure
+        }
         engine = Self.makeEngine(store: store, wifi: wifi)
 
         guard startEngine else { return }
@@ -129,6 +139,7 @@ final class AppModel {
     /// Checks whether macOS blocks LanLatch's local-network access; call at launch and when the popover appears.
     /// While blocked it checks every time, so the warning clears as soon as access is allowed.
     func refreshLocalNetworkAccess() {
+        guard !isDemo else { return }
         if !localNetworkBlocked, let last = lastLocalNetworkCheck,
            Date().timeIntervalSince(last) < Self.localNetworkCheckInterval { return }
         lastLocalNetworkCheck = Date()
@@ -147,6 +158,7 @@ final class AppModel {
     /// Re-reads the login item from the system; call when the popover or Settings appears.
     /// Re-reads the notification permission (it changes in System Settings, outside LanLatch).
     func refreshNotificationPermission() {
+        guard !isDemo else { notificationsAllowed = true; return }
         Task { notificationsAllowed = await notifier.isAllowed() }
     }
 
@@ -155,6 +167,7 @@ final class AppModel {
     }
 
     func refreshLaunchAtLogin() {
+        guard !isDemo else { return }
         syncingLaunchAtLogin = true
         launchAtLogin = LoginItem.isEnabled
         syncingLaunchAtLogin = false
@@ -261,6 +274,7 @@ final class AppModel {
     }
 
     func refreshNetworkSummary() {
+        guard !isDemo else { return }
         let fresh = NetworkSummary(snapshot: SystemSnapshotProvider.current(wifi: wifi),
                                    vpns: DetectedVPN.detect(InterfaceReader.current()),
                                    locationDenied: wifi.isAuthorizationDenied())
@@ -269,10 +283,10 @@ final class AppModel {
     }
 
     /// VPNs connected right now, for choosing the server's VPN.
-    func connectedVPNs() -> [DetectedVPN] { DetectedVPN.detect(InterfaceReader.current()) }
+    func connectedVPNs() -> [DetectedVPN] { isDemo ? [] : DetectedVPN.detect(InterfaceReader.current()) }
 
     /// The current Wi-Fi name, or nil when unknown, not on Wi-Fi or Location isn't authorized.
-    func currentSSID() -> String? { wifi.currentSSID().ssid }
+    func currentSSID() -> String? { isDemo ? networkSummary.ssid : wifi.currentSSID().ssid }
 
     /// True when Location access was refused, so a Wi-Fi rule can't read the network name.
     var wifiAccessDenied: Bool { wifi.isAuthorizationDenied() }
@@ -430,6 +444,7 @@ final class AppModel {
     }
 
     private func persistAndApply() {
+        guard !isDemo else { return }
         do {
             try store.save(servers)
         } catch {

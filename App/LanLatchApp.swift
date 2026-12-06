@@ -5,7 +5,18 @@ import LanLatchSystem
 
 @main
 struct LanLatchApp: App {
-    @State private var model = AppModel()
+    @State private var model = Self.makeModel()
+
+    /// Debug snapshot and update self-test runs never start the real engine (no mounting while rendering).
+    private static func makeModel() -> AppModel {
+        #if DEBUG
+        let env = ProcessInfo.processInfo.environment
+        if env["LANLATCH_SNAPSHOT"] != nil || env["LANLATCH_UPDATE_SELFTEST"] != nil {
+            return AppModel(startEngine: false, demo: env["LANLATCH_SNAPSHOT"] != nil)
+        }
+        #endif
+        return AppModel()
+    }
 
     init() {
         #if DEBUG

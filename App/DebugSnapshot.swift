@@ -1,9 +1,12 @@
 #if DEBUG
 import AppKit
 import SwiftUI
+import LanLatchCore
+import LanLatchSystem
 
-/// Debug builds only: `LANLATCH_SNAPSHOT=<dir>` renders the Settings window offscreen (light and dark) to PNGs
-/// and quits, so the layout can be checked without capturing the screen. The engine never starts.
+/// Debug builds only: `LANLATCH_SNAPSHOT=<dir>` renders the Settings pages and the menu offscreen (light and
+/// dark) to PNGs and quits, so the layout can be checked without capturing the screen. It uses made-up demo
+/// servers, never the saved ones, so the images can go in the README. The engine never starts.
 @MainActor
 enum DebugSnapshot {
     static func schedule(into dir: String) {
@@ -28,40 +31,119 @@ enum DebugSnapshot {
         }
     }
 
+    /// Every page is drawn from `DemoData`, never the saved servers, so the images are safe to publish.
     private static func run(into dir: String) {
         FileHandle.standardError.write(Data("snapshot start\n".utf8))
-        let model = AppModel(startEngine: false)
-        model.refreshNetworkSummary()
-        let pages: [(String, SettingsView.Item?)] = [
-            ("activity", .activity), ("general", .general),
+        let suite = "LanLatchDemo"
+        UserDefaults().removePersistentDomain(forName: suite)
+        let model = AppModel(defaults: UserDefaults(suiteName: suite)!, startEngine: false, demo: true)
+        DemoData.fill(model)
+        let out = URL(fileURLWithPath: dir)
+        let pages: [(String, SettingsView.Item)] = [
+            ("server", .server(DemoData.studioID)), ("general", .general), ("activity", .activity),
         ]
-        for (name, item) in pages {
-            for (suffix, appearance) in [("dark", NSAppearance.Name.darkAqua)] {
-                let view = SettingsView(model: model, initialSelection: item)
-                render(view, size: NSSize(width: 900, height: 1500), appearance: appearance,
-                       to: URL(fileURLWithPath: dir).appendingPathComponent("\(name)-\(suffix).png"))
+        for (suffix, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            for (name, item) in pages {
+                render(SettingsView(model: model, initialSelection: item), size: NSSize(width: 900, height: 720),
+                       appearance: appearance, to: out.appendingPathComponent("settings-\(name)-\(suffix).png"))
             }
+            render(MenuBarView(model: model), size: nil, appearance: appearance,
+                   to: out.appendingPathComponent("menu-\(suffix).png"))
         }
-        render(MenuBarView(model: model), size: NSSize(width: 340, height: 520), appearance: .darkAqua,
-               to: URL(fileURLWithPath: dir).appendingPathComponent("menubar-dark.png"))
         exit(0)
     }
 
-    private static func render(_ view: some View, size: NSSize, appearance: NSAppearance.Name, to url: URL) {
-        let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -20000, y: -20000), size: size),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+    /// `size` nil: a borderless window fitted to the view (the menu bar popover); otherwise a titled window.
+    private static func render(_ view: some View, size: NSSize?, appearance: NSAppearance.Name, to url: URL) {
+        let titled = size != nil
+        // The popover's own window draws its background; here the view brings one, with the popover's corners.
+        // Draw controls as in the focused window even though the app isn't frontmost.
+        let active = view.environment(\.controlActiveState, .key)
+        let root = titled ? AnyView(active) : AnyView(active
+            .background(Color(nsColor: .windowBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous)))
+        let host = NSHostingView(rootView: root)
+        let window = SnapshotWindow(contentRect: NSRect(origin: NSPoint(x: -20000, y: -20000),
+                                                  size: size ?? host.fittingSize),
+                              styleMask: titled ? [.titled, .closable, .miniaturizable, .resizable] : [.borderless],
                               backing: .buffered, defer: false)
         window.title = "LanLatch Settings"
+        if !titled { window.isOpaque = false; window.backgroundColor = .clear }
         window.appearance = NSAppearance(named: appearance)
-        window.contentView = NSHostingView(rootView: view)
+        window.contentView = host
         window.orderFrontRegardless()
         for _ in 0..<5 { RunLoop.main.run(until: Date().addingTimeInterval(0.2)) }
-        guard let frame = window.contentView?.superview,
+        if !titled { window.setContentSize(host.fittingSize) }
+        for _ in 0..<3 { RunLoop.main.run(until: Date().addingTimeInterval(0.2)) }
+        guard let frame = titled ? window.contentView?.superview : window.contentView,
               let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) else { return }
         frame.cacheDisplay(in: frame.bounds, to: rep)
         FileHandle.standardError.write(Data("rendered \(url.lastPathComponent)\n".utf8))
         try? rep.representation(using: .png, properties: [:])?.write(to: url)
         window.orderOut(nil)
+    }
+}
+#endif
+
+#if DEBUG
+/// Draws as the focused window, so switches, buttons and the window controls show their active colours.
+private final class SnapshotWindow: NSWindow {
+    override var isKeyWindow: Bool { true }
+    override var isMainWindow: Bool { true }
+    override var canBecomeKey: Bool { true }
+}
+
+/// Made-up servers and history for screenshots. Nothing here may come from a real setup.
+@MainActor
+enum DemoData {
+    static let studioID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+    static let officeID = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+
+    static func fill(_ model: AppModel) {
+        let studio = Server(
+            id: studioID, displayName: "Studio NAS", primary: ServerAddress(host: "studio-nas.local"),
+            alternate: AlternateRoute(address: ServerAddress(host: "100.64.0.10"), rule: .vpn(.tailscale)),
+            account: .user(name: "alex"),
+            shares: [Share(name: "Media", mountAtLaunch: true), Share(name: "Projects", mountAtLaunch: true),
+                     Share(name: "Photos", mountAtLaunch: true), Share(name: "Backups", mountAtLaunch: false)],
+            homeWiFi: ["Home Network"])
+        let office = Server(
+            id: officeID, displayName: "Office Server", primary: ServerAddress(host: "office-server.local"),
+            alternate: nil, account: .guest,
+            shares: [Share(name: "Shared", mountAtLaunch: true), Share(name: "Archive", mountAtLaunch: false)],
+            homeWiFi: ["Office Wi-Fi"], connectOnEthernet: false)
+        model.servers = [studio, office]
+        let mounted: Set<String> = ["Media", "Projects", "Photos"]
+        model.status = [studioID: .connected(.primary), officeID: .away]
+        model.mountedShares = [studioID: mounted, officeID: []]
+        model.wantedShares = [studioID: mounted, officeID: []]
+        model.mountPoints = [studioID: Dictionary(uniqueKeysWithValues: mounted.map { ($0, "/Volumes/\($0)") })]
+        var network = AppModel.NetworkSummary(ssid: "Home Network", ssidKnown: true, vpnConnected: false)
+        network.onWiFi = true
+        model.networkSummary = network
+        model.activity = activity()
+    }
+
+    private static func activity() -> [ActivityEntry] {
+        let now = Date()
+        func at(_ minutesAgo: Double, _ server: String?, _ kind: ActivityEntry.Kind, _ message: String) -> ActivityEntry {
+            ActivityEntry(date: now.addingTimeInterval(-minutesAgo * 60), serverName: server, kind: kind, message: message)
+        }
+        return [
+            at(312, "Studio NAS", .routeChange, "Switched Studio NAS to its alternate address — 3 shares remounted"),
+            at(312, "Studio NAS", .mount, "Mounted Media from smb://100.64.0.10"),
+            at(312, "Studio NAS", .mount, "Mounted Projects from smb://100.64.0.10"),
+            at(312, "Studio NAS", .mount, "Mounted Photos from smb://100.64.0.10"),
+            at(301, "Office Server", .routeChange, "Not on a home network and Office Server's VPN isn't connected; unmounted"),
+            at(48, "Studio NAS", .info, "Switching Studio NAS to its main address…"),
+            at(47, "Studio NAS", .unmount, "Unmounted /Volumes/Media"),
+            at(47, "Studio NAS", .unmount, "Unmounted /Volumes/Projects"),
+            at(47, "Studio NAS", .unmount, "Unmounted /Volumes/Photos"),
+            at(47, "Studio NAS", .mount, "Mounted Media from smb://studio-nas.local"),
+            at(47, "Studio NAS", .mount, "Mounted Projects from smb://studio-nas.local"),
+            at(47, "Studio NAS", .mount, "Mounted Photos from smb://studio-nas.local (took 2 s)"),
+            at(47, "Studio NAS", .routeChange, "Switched Studio NAS to its main address — 3 shares remounted"),
+        ]
     }
 }
 #endif

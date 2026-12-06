@@ -16,6 +16,16 @@
   &nbsp;·&nbsp; <a href="#-support-lanlatch">☕ Donate</a>
 </p>
 
+<p align="center">
+  <img src="docs/images/menu.png" width="300" alt="LanLatch menu showing two servers and their shares">
+  &nbsp;&nbsp;
+  <img src="docs/images/settings-server.png" width="520" alt="LanLatch settings for a server: address, home Wi-Fi and VPN alternate address">
+</p>
+<p align="center">
+  <img src="docs/images/settings-activity.png" width="620" alt="LanLatch activity log">
+</p>
+<p align="center"><sub>Screenshots use made-up example servers.</sub></p>
+
 ## ☕ Support LanLatch
 
 > **LanLatch is free, with no ads, no tracking, and no subscription. It's built and maintained by one person in their spare time.**

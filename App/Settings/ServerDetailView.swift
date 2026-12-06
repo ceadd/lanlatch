@@ -207,7 +207,9 @@ struct ServerDetailView: View {
     }
 
     private func refreshSavedPasswordFlag(_ server: Server) {
-        if case .user(let name) = server.account {
+        if model.isDemo {
+            hasSavedPassword = true
+        } else if case .user(let name) = server.account {
             hasSavedPassword = ((try? credentials.password(host: server.primary.host, account: name)) ?? nil) != nil
         } else {
             hasSavedPassword = false
