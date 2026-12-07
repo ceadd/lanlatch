@@ -26,7 +26,13 @@ struct AddServerSheet: View {
             }
         }
         .frame(width: 980, height: 620)
-        .onAppear { form.startDiscovery() }
+        .onAppear {
+            #if DEBUG
+            // Debug screenshots: made-up servers instead of searching this Mac's network.
+            if app.isDemo { DemoData.fill(form); return }
+            #endif
+            form.startDiscovery()
+        }
         .onDisappear { form.stopDiscovery() }
     }
 
@@ -173,12 +179,14 @@ struct AddServerSheet: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Password").font(.system(size: 12)).foregroundStyle(.secondary)
                         SecureField("Password", text: $form.password,
-                                    prompt: Text(form.hasSavedPassword ? "Saved in Keychain · leave empty to use it" : ""))
+                                    prompt: Text(form.hasSavedPassword ? "Saved in Keychain" : ""))
                             .textFieldStyle(.roundedBorder).labelsHidden()
                             .onSubmit { Task { await form.signInAndList() } }
                     }
                 }
-                Text("Saved in your Mac’s Keychain. LanLatch never stores it anywhere else.")
+                Text(form.hasSavedPassword
+                     ? "Leave the password empty to use the one saved in your Keychain."
+                     : "Saved in your Mac’s Keychain. LanLatch never stores it anywhere else.")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
             }
             HStack {

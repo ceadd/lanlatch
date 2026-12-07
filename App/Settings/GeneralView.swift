@@ -1,4 +1,5 @@
 import SwiftUI
+import LanLatchCore
 
 struct GeneralView: View {
     @Bindable var model: AppModel
@@ -12,14 +13,39 @@ struct GeneralView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-        PageHeader { Text("General") }
+            PageHeader { Text("General") }
+            form
+        }
+        .onAppear {
+            model.refreshLaunchAtLogin()
+            model.refreshNotificationPermission()
+        }
+        // Back from System Settings: notice a permission just turned on.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshLaunchAtLogin()
+            model.refreshNotificationPermission()
+        }
+    }
+
+    private var form: some View {
         Form {
             Section {
                 Toggle("Launch at login", isOn: $model.launchAtLogin)
+                if model.needsLoginApproval {
+                    LabeledContent {
+                        Button("Open Login Items") { model.openLoginItemsSettings() }
+                    } label: {
+                        Text("Waiting for your approval")
+                        Text("Allow LanLatch in System Settings › General › Login Items.")
+                    }
+                }
                 Toggle(isOn: $model.autoReconnect) {
                     Text("Reconnect automatically")
                     Text("Mount shares again after network changes, sleep and VPN switches.")
                 }
+            }
+            if let error = model.lastError, !model.needsLoginApproval {
+                Section { ErrorText(error) }
             }
             Section("Notifications") {
                 if model.notificationsAllowed == false {
@@ -33,9 +59,6 @@ struct GeneralView: View {
                 Toggle("When a server switches address or reconnects", isOn: $model.notifyOnSwitch)
                 Toggle("When a server disconnects or becomes unreachable", isOn: $model.notifyOnLoss)
                 Toggle("When sign-in fails", isOn: $model.notifyOnAuthFailure)
-            }
-            if let error = model.lastError {
-                Section { Text(error).foregroundStyle(Palette.red) }
             }
             Section("Software Update") {
                 LabeledContent("Installed") { Text("Version \(version)").foregroundStyle(.secondary) }
@@ -61,15 +84,6 @@ struct GeneralView: View {
             }
         }
         .formStyle(.grouped)
-        }
-        .onAppear {
-            model.refreshLaunchAtLogin()
-            model.refreshNotificationPermission()
-        }
-        // Back from System Settings: notice a permission just turned on.
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            model.refreshNotificationPermission()
-        }
     }
 
     @ViewBuilder private var updateRow: some View {
@@ -77,7 +91,7 @@ struct GeneralView: View {
         case .available(let release):
             LabeledContent {
                 HStack(spacing: 8) {
-                    Link("What's New", destination: release.page)
+                    Link("What's New", destination: Self.releasePage(release))
                     Button("Install and Relaunch") { Task { await model.installUpdate() } }
                         .buttonStyle(.borderedProminent)
                 }
@@ -99,6 +113,12 @@ struct GeneralView: View {
         case .idle:
             LabeledContent("Updates") { checkButton }
         }
+    }
+
+    /// The release's page from GitHub's answer, opened only when it is an https page on github.com.
+    private static func releasePage(_ release: GitHubRelease) -> URL {
+        let page = release.page
+        return page.scheme == "https" && page.host?.lowercased() == "github.com" ? page : GitHubRepo.releasesURL
     }
 
     private var checkButton: some View {

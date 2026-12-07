@@ -20,6 +20,15 @@ struct ShareListerTests {
         #expect(a.last == "//alex@nas:1445")
     }
 
+    @Test func onlyLineStartsCountAsPasswordPrompts() {
+        #expect(SMBUtilShareLister.promptCount(in: "Password for nas: ") == 1)
+        #expect(SMBUtilShareLister.promptCount(in: "Password for nas: \r\nPassword for nas: ") == 2)
+        // A share comment listed after sign-in is not a prompt.
+        let listing = "Password for nas: \r\nShare        Type    Comments\r\nMedia        Disk    Password for the team\r\n"
+        #expect(SMBUtilShareLister.promptCount(in: listing) == 1)
+        #expect(SMBUtilShareLister.promptCount(in: "") == 0)
+    }
+
     @Test func usernameSpecialCharactersArePercentEncoded() {
         let a = SMBUtilShareLister.arguments(address: ServerAddress(host: "nas"), account: .user(name: "a@b;c:d"))
         #expect(a.last == "//a%40b%3Bc%3Ad@nas")

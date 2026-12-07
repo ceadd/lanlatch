@@ -66,7 +66,7 @@ struct MenuBarView: View {
                 Text(summary).font(.system(size: 12)).foregroundStyle(.secondary)
             }
             Spacer()
-            NetworkChip(kind: networkKind)
+            if !model.servers.isEmpty { NetworkChip(kind: networkKind) }
         }
         .padding(.horizontal, 18)
         .padding(.top, 16)
@@ -127,12 +127,15 @@ struct MenuBarView: View {
 
     // MARK: Buttons and menu
 
+    private var anyMounted: Bool { model.servers.contains { !(model.mountedShares[$0.id] ?? []).isEmpty } }
+
     private var mountButtons: some View {
         HStack(spacing: 8) {
             Button("Mount all") { model.mountAll() }
                 .buttonStyle(FilledButtonStyle())
             Button("Unmount all") { model.unmountAll() }
                 .buttonStyle(OutlineButtonStyle())
+                .disabled(!anyMounted)
         }
         .padding(12)
     }
@@ -154,7 +157,7 @@ struct MenuBarView: View {
                     model.revealInFinder(server: s)
                 }
             }
-            .disabled(!model.servers.contains { !(model.mountedShares[$0.id] ?? []).isEmpty })
+            .disabled(!anyMounted)
             MenuItemButton(title: "Settings…") { SettingsActivation.open(openSettings, model: model) }
                 .keyboardShortcut(",")
             MenuItemButton(title: "Quit LanLatch") { NSApp.terminate(nil) }
@@ -185,8 +188,8 @@ private struct ServerCard: View {
 
     private func alternateLine(_ alternate: AlternateRoute) -> String {
         switch alternate.rule {
-        case .vpn(let vpn): "With \(vpn.name): \(alternate.address.displayString)"
-        case .primaryUnreachable: "Fallback: \(alternate.address.displayString)"
+        case .vpn(let vpn): "With \(vpn.name): \(alternate.address.hostLabel)"
+        case .primaryUnreachable: "Fallback: \(alternate.address.hostLabel)"
         }
     }
 
@@ -201,7 +204,8 @@ private struct ServerCard: View {
                                 in: RoundedRectangle(cornerRadius: 8))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(server.displayName).font(.system(size: 14, weight: .semibold))
-                    Text(routeLine).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                    Text(routeLine).font(.system(size: 12)).foregroundStyle(.secondary)
+                        .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 let counts = ShareCounts(model: model, server: server)
@@ -237,13 +241,15 @@ private struct ServerCard: View {
         switch status {
         case .connected(let route), .switchingPending(from: let route, to: _):
             let name = route == .alternate ? "Alternate" : "Main"
-            return "\(name) address · \(server.address(for: route)?.displayString ?? "")"
+            return "\(name) address · \(server.address(for: route)?.hostLabel ?? "")"
         case .waitingForNetwork: return "Unreachable · waiting for network"
-        case .away: return "Away from home · connects on home Wi-Fi or its VPN"
+        case .away:
+            if case .vpn(let vpn)? = server.alternate?.rule { return "Away from home · connects at home or over \(vpn.name)" }
+            return "Away from home · connects on a home network"
         case .authFailed: return "Sign-in failed · check Settings"
         case .error(let message): return message
-        case .paused: return "Paused · \(server.primary.displayString)"
-        case .idle, .none: return "Not connected · \(server.primary.displayString)"
+        case .paused: return "Paused · \(server.primary.hostLabel)"
+        case .idle, .none: return "Not connected · \(server.primary.hostLabel)"
         }
     }
 }
@@ -307,7 +313,7 @@ private struct NetworkChip: View {
         switch kind {
         case .home: "Home network"
         case .alternate: "Alternate address"
-        case .offline: "Offline"
+        case .offline: "Not connected"
         }
     }
 
@@ -370,15 +376,29 @@ private struct FilledButtonStyle: ButtonStyle {
 }
 
 private struct OutlineButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 13, weight: .medium))
-            .frame(maxWidth: .infinity, minHeight: 34)
-            .background(Color(nsColor: .controlBackgroundColor).opacity(configuration.isPressed ? 0.7 : 1),
-                        in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.primary.opacity(0.15)))
-            .contentShape(Rectangle())
+    func makeBody(configuration: Configuration) -> some View { OutlineButton(configuration: configuration) }
+
+    /// A view, so it can read whether the button is enabled (a ButtonStyle can't).
+    private struct OutlineButton: View {
+        let configuration: ButtonStyleConfiguration
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            configuration.label
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(isEnabled ? .primary : .tertiary)
+                .frame(maxWidth: .infinity, minHeight: 34)
+                .background(Color(nsColor: .controlBackgroundColor).opacity(configuration.isPressed ? 0.7 : 1),
+                            in: RoundedRectangle(cornerRadius: 9))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.primary.opacity(isEnabled ? 0.15 : 0.08)))
+                .contentShape(Rectangle())
+        }
     }
+}
+
+extension ServerAddress {
+    /// The host (and a non-default port) without `smb://`, for the menu's narrow lines.
+    var hostLabel: String { port.map { "\(host):\($0)" } ?? host }
 }
 
 extension ServerStatus {

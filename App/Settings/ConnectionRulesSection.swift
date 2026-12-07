@@ -55,7 +55,11 @@ struct ConnectionRulesSection: View {
         if SSIDList.parse(ssidText).isEmpty {
             return "The main address is used on any Wi-Fi network. Add your home network (names separated by commas) so LanLatch doesn't try elsewhere, like at a friend's."
         }
-        return "The main address is used only on these networks. Anywhere else LanLatch unmounts and stops trying, unless the VPN below is connected."
+        // Mention the VPN only for a server that has one.
+        guard case .vpn(let vpn)? = server.alternate?.rule else {
+            return "The main address is used only on these networks. Anywhere else LanLatch unmounts and stops trying."
+        }
+        return "The main address is used only on these networks. Anywhere else LanLatch unmounts and stops trying, unless \(vpn.name) is connected."
     }
 
     private func commit() {

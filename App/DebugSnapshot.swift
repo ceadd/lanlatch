@@ -50,6 +50,24 @@ enum DebugSnapshot {
             render(MenuBarView(model: model), size: nil, appearance: appearance,
                    to: out.appendingPathComponent("menu-\(suffix).png"))
         }
+        // Other states, for checking layouts (light only).
+        let settingsSize = NSSize(width: 900, height: 720)
+        render(SettingsView(model: model, initialSelection: .server(DemoData.officeID)), size: settingsSize,
+               appearance: .aqua, to: out.appendingPathComponent("settings-office-light.png"))
+        render(AddServerSheet(app: model) { _ in }, size: NSSize(width: 980, height: 620), appearance: .aqua,
+               to: out.appendingPathComponent("add-server-light.png"))
+        DemoData.trouble(model)
+        render(MenuBarView(model: model), size: nil, appearance: .aqua,
+               to: out.appendingPathComponent("menu-trouble-light.png"))
+        render(SettingsView(model: model, initialSelection: .server(DemoData.studioID)), size: settingsSize,
+               appearance: .aqua, to: out.appendingPathComponent("settings-trouble-light.png"))
+        render(SettingsView(model: model, initialSelection: .general), size: settingsSize,
+               appearance: .aqua, to: out.appendingPathComponent("settings-general-trouble-light.png"))
+        DemoData.empty(model)
+        render(MenuBarView(model: model), size: nil, appearance: .aqua,
+               to: out.appendingPathComponent("menu-empty-light.png"))
+        render(SettingsView(model: model, initialSelection: .activity), size: settingsSize,
+               appearance: .aqua, to: out.appendingPathComponent("settings-empty-light.png"))
         exit(0)
     }
 
@@ -124,6 +142,49 @@ enum DemoData {
         model.activity = activity()
     }
 
+    /// Problems everywhere: a rejected sign-in, an unreachable server, an update, Local Network blocked.
+    static func trouble(_ model: AppModel) {
+        model.status = [studioID: .authFailed, officeID: .waitingForNetwork]
+        model.mountedShares = [studioID: [], officeID: []]
+        model.wantedShares = [studioID: ["Media", "Projects", "Photos"], officeID: ["Shared"]]
+        model.mountPoints = [:]
+        model.localNetworkBlocked = true
+        model.lastError = "Approve LanLatch in System Settings › General › Login Items"
+        let page = URL(string: "https://github.com/ceadd/lanlatch/releases")!
+        let zip = GitHubRelease.Asset(name: "LanLatch-1.2.0-b21.zip", url: page, size: 1)
+        model.updateState = .available(GitHubRelease(tag: "v1.2.0-b21", page: page, assets: [zip]))
+    }
+
+    /// A first launch: no servers, nothing logged.
+    static func empty(_ model: AppModel) {
+        model.servers = []
+        model.status = [:]
+        model.mountedShares = [:]
+        model.wantedShares = [:]
+        model.activity = []
+        model.localNetworkBlocked = false
+        model.lastError = nil
+        model.updateState = .idle
+    }
+
+    /// The add-a-server window part way through: servers found, one selected and signed in.
+    static func fill(_ form: AddServerModel) {
+        form.found = [
+            DiscoveredServer(name: "Studio NAS", ipv4: "192.0.2.10", host: "studio-nas.local", port: 445,
+                             sources: [.bonjour, .scan], model: "NAS"),
+            DiscoveredServer(name: "Office Server", ipv4: "192.0.2.20", host: "office-server.local", port: 445,
+                             sources: [.bonjour, .recent]),
+            DiscoveredServer(ipv4: "192.0.2.30", host: "192.0.2.30", port: 445, sources: [.scan]),
+        ]
+        form.progress = [.bonjour: 1, .scan: 1, .recent: 1]
+        form.selected = form.found.first?.id
+        form.account = .user(name: "alex")
+        form.hasSavedPassword = true
+        form.shares = [Share(name: "Media", mountAtLaunch: true), Share(name: "Projects", mountAtLaunch: true),
+                       Share(name: "Photos", mountAtLaunch: true), Share(name: "Backups", mountAtLaunch: false)]
+        form.didList = true
+    }
+
     private static func activity() -> [ActivityEntry] {
         let now = Date()
         func at(_ minutesAgo: Double, _ server: String?, _ kind: ActivityEntry.Kind, _ message: String) -> ActivityEntry {
@@ -134,7 +195,7 @@ enum DemoData {
             at(312, "Studio NAS", .mount, "Mounted Media from smb://100.64.0.10"),
             at(312, "Studio NAS", .mount, "Mounted Projects from smb://100.64.0.10"),
             at(312, "Studio NAS", .mount, "Mounted Photos from smb://100.64.0.10"),
-            at(301, "Office Server", .routeChange, "Not on a home network and Office Server's VPN isn't connected; unmounted"),
+            at(301, "Office Server", .routeChange, "Not on a home network; unmounted Office Server's shares"),
             at(48, "Studio NAS", .info, "Switching Studio NAS to its main address…"),
             at(47, "Studio NAS", .unmount, "Unmounted /Volumes/Media"),
             at(47, "Studio NAS", .unmount, "Unmounted /Volumes/Projects"),

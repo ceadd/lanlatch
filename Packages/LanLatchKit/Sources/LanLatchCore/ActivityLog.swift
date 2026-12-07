@@ -9,7 +9,7 @@ public enum NotificationKind: String, Codable, Sendable {
     case switchingAfterVPN
     /// Back on an address after having none (e.g. home again).
     case reconnected
-    /// Unmounted on purpose: not on a home network and the VPN isn't connected.
+    /// Unmounted on purpose: not on a home network (and the server's VPN, if it has one, isn't connected).
     case disconnected
 }
 

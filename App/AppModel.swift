@@ -179,6 +179,11 @@ final class AppModel {
         }
     }
 
+    /// Launch at login is registered but macOS is waiting for the user to approve it.
+    var needsLoginApproval: Bool { lastError == Self.loginApprovalHint }
+
+    func openLoginItemsSettings() { LoginItem.openSettings() }
+
     private func applyLaunchAtLogin(_ on: Bool) {
         let needsChange = on ? !LoginItem.isEnabled : LoginItem.isRegistered
         if needsChange {
@@ -209,15 +214,17 @@ final class AppModel {
         let engine = engine
         let autoReconnect = autoReconnect
         streamTasks.append(Task { [weak self] in
-            for await statuses in await engine.statusStream() { self?.status = statuses }
+            // Assigned only when different: every assignment redraws the menu bar icon and open windows.
+            for await statuses in await engine.statusStream() where self?.status != statuses { self?.status = statuses }
         })
         streamTasks.append(Task { [weak self] in
+            // Published after every evaluation, including the minutely health checks that change nothing.
             for await mounts in await engine.mountsStream() {
                 let wanted = await engine.wantedShares()
-                let points = await Self.mountPoints(engine, for: Array(mounts.keys))
-                self?.mountedShares = mounts
-                self?.wantedShares = wanted
-                self?.mountPoints = points
+                let points = await engine.mountedSharesByServer()
+                guard let self else { return }
+                if mountedShares != mounts { mountedShares = mounts }
+                self.apply(wanted: wanted, points: points)
             }
         })
         streamTasks.append(Task { [weak self] in
@@ -458,14 +465,12 @@ final class AppModel {
     }
 
     private func refreshWanted() async {
-        wantedShares = await engine.wantedShares()
-        mountPoints = await Self.mountPoints(engine, for: servers.map(\.id))
+        apply(wanted: await engine.wantedShares(), points: await engine.mountedSharesByServer())
     }
 
-    private static func mountPoints(_ engine: Engine, for ids: [UUID]) async -> [UUID: [String: String]] {
-        var result: [UUID: [String: String]] = [:]
-        for id in ids { result[id] = await engine.mountedShares(of: id) }
-        return result
+    private func apply(wanted: [UUID: Set<String>], points: [UUID: [String: String]]) {
+        if wantedShares != wanted { wantedShares = wanted }
+        if mountPoints != points { mountPoints = points }
     }
 }
 

@@ -266,13 +266,19 @@ public actor Engine {
     }
 
     /// Share name to real mount point for the server's mounted shares (owned or foreign).
-    public func mountedShares(of serverID: UUID) -> [String: String] {
-        guard let s = servers.first(where: { $0.id == serverID }) else { return [:] }
-        let resolved = resolvedHosts[serverID] ?? [:]
-        let records = mountTable.smbMounts(ownedMountPoints: Set(owned.keys))
-            .filter { route(of: $0, server: s, resolved: resolved) != nil }
-        return Dictionary(records.map { (s.configuredShareName($0.share), $0.mountPoint) },
-                          uniquingKeysWith: { first, _ in first })
+    public func mountedShares(of serverID: UUID) -> [String: String] { mountedSharesByServer()[serverID] ?? [:] }
+
+    /// `mountedShares(of:)` for every server, from a single read of the mount table.
+    public func mountedSharesByServer() -> [UUID: [String: String]] {
+        let table = mountTable.smbMounts(ownedMountPoints: Set(owned.keys))
+        var result: [UUID: [String: String]] = [:]
+        for s in servers {
+            let resolved = resolvedHosts[s.id] ?? [:]
+            let records = table.filter { route(of: $0, server: s, resolved: resolved) != nil }
+            result[s.id] = Dictionary(records.map { (s.configuredShareName($0.share), $0.mountPoint) },
+                                      uniquingKeysWith: { first, _ in first })
+        }
+        return result
     }
 
     /// Share names each server currently wants mounted (changes only during evaluations).

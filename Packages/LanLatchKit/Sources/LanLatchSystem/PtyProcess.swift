@@ -13,9 +13,14 @@ final class PtyCancelFlag: @unchecked Sendable {
 /// prompt through `/dev/tty` (readpassphrase) talk to us rather than to the user's terminal.
 struct PtyProcess {
     enum Response { case none, write(String), abort }
-    enum Outcome { case exited, timedOut, aborted, cancelled }
+    /// `overflow`: the child wrote more than `maxOutput` bytes and was stopped.
+    enum Outcome { case exited, timedOut, aborted, cancelled, overflow }
     struct Result { var status: Int32; var output: String; var outcome: Outcome }
     struct Failure: Error { var message: String }
+
+    /// The output kept in memory. `smbutil view` writes a few kilobytes; a server that answers with
+    /// megabytes of share names is cut off rather than filling memory.
+    static let maxOutput = 1 << 20
 
     /// Blocking. `respond` sees all output so far after each read and may answer (written to the pty master).
     static func run(executable: String, args: [String], timeout: Duration,
@@ -32,7 +37,7 @@ struct PtyProcess {
 
         var nameBuf = [CChar](repeating: 0, count: 128)
         guard ttyname_r(slave, &nameBuf, nameBuf.count) == 0 else { close(slave); throw Failure(message: "ttyname failed") }
-        let slavePath = String(cString: nameBuf)
+        let slavePath = String(decoding: nameBuf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
 
         var actions: posix_spawn_file_actions_t? = nil
         var attrs: posix_spawnattr_t? = nil
@@ -70,6 +75,7 @@ struct PtyProcess {
             if n < 0 { if errno == EINTR || errno == EAGAIN { continue }; break } // EIO: child closed the pty
             if n == 0 { break }
             data.append(contentsOf: buf[0..<n])
+            if data.count > maxOutput { outcome = .overflow; break }
             switch respond(String(decoding: data, as: UTF8.self)) {
             case .none: break
             case .abort: outcome = .aborted; break loop

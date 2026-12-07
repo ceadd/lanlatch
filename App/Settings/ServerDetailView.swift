@@ -166,7 +166,7 @@ struct ServerDetailView: View {
         return Section("Last Event") {
             if let entry {
                 LabeledContent {
-                    Text(entry.date.formatted(date: .omitted, time: .shortened)).foregroundStyle(.secondary)
+                    Text(ActivityDate.label(entry.date)).foregroundStyle(.secondary)
                 } label: {
                     Text(entry.message).lineLimit(2)
                 }

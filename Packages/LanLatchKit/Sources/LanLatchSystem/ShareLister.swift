@@ -70,6 +70,12 @@ public struct SMBUtilShareLister: ShareListing {
         }
     }
 
+    /// Password prompts in the output so far: lines that start with `Password for`. Only line starts count, so a
+    /// share comment containing those words (listed after sign-in) is never taken for a prompt.
+    static func promptCount(in text: String) -> Int {
+        text.split(whereSeparator: \.isNewline).filter { $0.drop(while: \.isWhitespace).hasPrefix("Password for") }.count
+    }
+
     /// Blocking; runs on a dedicated dispatch thread.
     private static func run(arguments: [String], password: String?, cancel: PtyCancelFlag) -> Swift.Result<String, ShareListError> {
         var promptsAnswered = 0
@@ -82,7 +88,7 @@ public struct SMBUtilShareLister: ShareListing {
             res = try PtyProcess.run(executable: "/bin/sh",
                                      args: ["-c", "/usr/bin/smbutil \"$@\"", "smbutil"] + arguments,
                                      timeout: .seconds(timeout), cancel: cancel) { text in
-                let prompts = text.components(separatedBy: "Password for").count - 1
+                let prompts = promptCount(in: text)
                 guard prompts > promptsAnswered else { return .none }
                 // A prompt we cannot answer, or a repeat prompt (password rejected), is an auth failure.
                 guard let password, !password.isEmpty else { unanswered = true; return .abort }
@@ -97,6 +103,7 @@ public struct SMBUtilShareLister: ShareListing {
         case .aborted: return .failure(unanswered ? .passwordRequired : .authFailed)
         case .timedOut: return .failure(.unreachable)
         case .cancelled: return .failure(.other("cancelled"))
+        case .overflow: return .failure(.other("the server's answer was too long"))
         case .exited: break
         }
         let text = res.output

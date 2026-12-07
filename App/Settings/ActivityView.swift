@@ -41,7 +41,7 @@ struct ActivityView: View {
                                 }
                             }
                             Spacer(minLength: 12)
-                            Text(entry.date.formatted(date: .abbreviated, time: .shortened))
+                            Text(ActivityDate.label(entry.date))
                                 .font(.system(size: 11)).foregroundStyle(.secondary)
                                 .monospacedDigit()
                         }
@@ -70,5 +70,20 @@ struct ActivityView: View {
         case .mount: Palette.green
         default: .secondary
         }
+    }
+}
+
+/// A short timestamp for log rows: the time today, "Yesterday" plus the time, the date without the year this
+/// year, the full date before that.
+enum ActivityDate {
+    static func label(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        let time = date.formatted(date: .omitted, time: .shortened)
+        if calendar.isDate(date, inSameDayAs: now) { return time }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) { return "Yesterday, \(time)" }
+        if calendar.isDate(date, equalTo: now, toGranularity: .year) {
+            return date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+        }
+        return date.formatted(date: .abbreviated, time: .shortened)
     }
 }

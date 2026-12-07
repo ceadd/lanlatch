@@ -36,8 +36,10 @@ public struct Updater: Sendable {
         #if DEBUG
         if ProcessInfo.processInfo.environment["LANLATCH_RELEASES_URL"] != nil { return true }
         #endif
-        return url.scheme == "https" && url.host?.lowercased() == "github.com"
-            && url.path.hasPrefix("/\(repository)/releases/download/")
+        // No `..` (GitHub would resolve it to another repository), no credentials, no port.
+        guard url.scheme == "https", url.host?.lowercased() == "github.com", url.port == nil,
+              url.user == nil, url.password == nil, !url.pathComponents.contains("..") else { return false }
+        return url.path.hasPrefix("/\(repository)/releases/download/")
     }
 
     private let session: URLSession

@@ -521,7 +521,9 @@ extension Engine {
         guard !outcome.deferred, let previous, previous != decided else { return }
         if decided == .none && away {
             guard hadMounts else { return }
-            record(.routeChange, s, "Not on a home network and \(s.displayName)'s VPN isn't connected; unmounted",
+            // A VPN is mentioned only for a server that has one.
+            let why = if case .vpn(let vpn)? = s.alternate?.rule { " and \(vpn.name) isn't connected" } else { "" }
+            record(.routeChange, s, "Not on a home network\(why); unmounted \(s.displayName)'s shares",
                    notification: .disconnected)
         } else if decided == .none {
             guard hadMounts else { return }

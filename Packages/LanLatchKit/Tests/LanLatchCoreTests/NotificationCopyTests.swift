@@ -46,8 +46,9 @@ struct NotificationGatingTests {
         #expect(switching.title == "Switching Test NAS to its main address")
         let back = NotificationCopy.make(kind: .reconnected, serverName: "Test NAS", route: .alternate, shareCount: 2)
         #expect(back.title == "Connected to Test NAS" && back.body == "2 shares mounted from its alternate address")
-        #expect(NotificationCopy.make(kind: .disconnected, serverName: "Test NAS", route: nil, shareCount: nil)
-            .title == "Disconnected from Test NAS")
+        let away = NotificationCopy.make(kind: .disconnected, serverName: "Test NAS", route: nil, shareCount: nil)
+        #expect(away.title == "Disconnected from Test NAS")
+        #expect(!away.body.contains("VPN"))  // the server may not have one
         let none = NotificationPrefs(onSwitch: false, onLoss: false, onAuthFailure: true)
         for kind in [NotificationKind.switching, .reconnected, .disconnected] {
             #expect(!NotificationCopy.shouldPost(kind: kind, prefs: none))

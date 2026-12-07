@@ -42,7 +42,7 @@ public enum NotificationCopy {
             return ("Connected to \(serverName)", "\(shares) mounted from its \(address) address")
         case .disconnected:
             return ("Disconnected from \(serverName)",
-                    "Not on a home network and the VPN isn't connected. Shares were unmounted safely.")
+                    "Not on a home network, so its shares were unmounted safely. They come back when you are.")
         case .lost:
             return ("\(serverName) is unreachable",
                     "Shares were disconnected safely and will reconnect when it's back")
