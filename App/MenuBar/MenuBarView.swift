@@ -20,8 +20,8 @@ struct MenuBarView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            if let release = model.availableUpdate {
-                UpdateBanner(release: release) { Task { await model.installUpdate() } }
+            if model.availableUpdate != nil || model.updateState == .installing {
+                UpdateBanner(state: model.updateState) { Task { await model.installUpdate() } }
                     .padding(.horizontal, 12).padding(.bottom, 10)
             }
             if model.localNetworkBlocked {
@@ -411,23 +411,46 @@ extension ServerStatus {
     }
 }
 
-/// Shown at the top of the popover when a newer release is on GitHub.
+/// Shown at the top of the popover when a newer release is on GitHub, while it installs, and if that fails.
 private struct UpdateBanner: View {
-    let release: GitHubRelease
+    let state: AppModel.UpdateState
     let install: () -> Void
+
+    private var title: String {
+        switch state {
+        case .installing: "Installing the update…"
+        case .installFailed: "Update failed"
+        default: "Update available"
+        }
+    }
+
+    private var buttonTitle: String { if case .installFailed = state { "Try Again" } else { "Install" } }
+
+    private var detail: String {
+        switch state {
+        case .available(let release): "Version \(release.version?.description ?? release.tag)"
+        case .installFailed(_, let message): message
+        default: "LanLatch will reopen by itself"
+        }
+    }
 
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "arrow.down.circle.fill").font(.system(size: 18)).foregroundStyle(Palette.blue)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Update available").font(.system(size: 13, weight: .semibold))
-                Text("Version \(release.version?.description ?? release.tag)")
+                Text(title).font(.system(size: 13, weight: .semibold))
+                Text(detail)
                     .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
-            Button("Install", action: install)
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
+            if state == .installing {
+                ProgressView().controlSize(.small)
+            } else {
+                Button(buttonTitle, action: install)
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+            }
         }
         .padding(10)
         .background(Palette.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))

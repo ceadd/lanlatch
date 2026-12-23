@@ -16,8 +16,14 @@ extension Engine {
     /// so no state is written for a removed server.
     func evaluate(server s: Server, snapshot: NetworkSnapshot, table: [MountRecord], plan: Plan) async {
         let latched = authLatched.contains(s.id)
-        guard plan.mayEvaluate(s.id, latched: latched) else { return }
-        if latched { authLatched.remove(s.id) }  // a user retry; re-latched if sign-in fails again
+        // A server whose sign-in was rejected isn't retried until the user acts. Volumes it still has are looked
+        // after, though: once they go dead they must be cleared, or Finder hangs on them.
+        let cleanupOnly = !plan.mayEvaluate(s.id, latched: latched)
+        if cleanupOnly {
+            guard lastSeen.values.contains(where: { $0.serverID == s.id }) else { return }
+        } else if latched {
+            authLatched.remove(s.id)  // a user retry; re-latched if sign-in fails again
+        }
         if let problem = Self.addressProblem(s) {
             if statuses[s.id] != .error(problem) { record(.error, s, problem) }
             setStatus(.error(problem), for: s.id)
@@ -36,6 +42,7 @@ extension Engine {
         if probed.blocked {
             // Says nothing about the server: touch no mount until macOS lets LanLatch reach the network again.
             remember(mine, server: s, resolved: resolved)
+            if cleanupOnly { return }
             if statuses[s.id] != .error(Self.localNetworkBlocked) { record(.error, s, Self.localNetworkBlocked) }
             setStatus(.error(Self.localNetworkBlocked), for: s.id)
             return
@@ -60,6 +67,13 @@ extension Engine {
                       for: s.id)
             return
         }
+
+        if cleanupOnly, decided != .none {
+            // Nothing can be mounted, so working volumes stay where they are.
+            actions.removeAll { if case .unmountDead = $0 { false } else { true } }
+        }
+        previousProblems[s.id] = problems[s.id]
+        problems[s.id] = []
 
         var outcome = Outcome()
         var password: String?
@@ -307,7 +321,7 @@ extension Engine {
             case .mount(let share, _) where blocked.contains(ShareName.key(share)):
                 let message = "Couldn't mount \(share): its old volume is still mounted; will try again"
                 outcome.errors.append(message)
-                record(.error, s, message)
+                recordProblem(.error, s, message)
             case .mount(let share, let route):
                 switch await mountShare(share, route: route, server: s, resolved: resolved, password: password) {
                 case .mounted: outcome.mounted += 1
@@ -321,7 +335,7 @@ extension Engine {
                     record(.unmount, s, "Unmounted \(mountPoint)")
                 } catch .busy where decided == .none {
                     // Nowhere to connect, but files are open: never force a working mount; retried at the next check.
-                    record(.info, s, "Files are open on \(mountPoint); it will be unmounted when they are closed")
+                    recordProblem(.info, s, "Files are open on \(mountPoint); it will be unmounted when they are closed")
                 } catch .busy {
                     // Route change: never force a working mount.
                     outcome.deferred = true
@@ -330,7 +344,7 @@ extension Engine {
                 } catch {
                     let message = "Couldn't unmount \(mountPoint): \(Self.describe(error))"
                     outcome.errors.append(message)
-                    record(.error, s, message)
+                    recordProblem(.error, s, message)
                     if let key = shareKey(of: mountPoint) { blocked.insert(key) }
                 }
             case .deferSwitch:
@@ -356,7 +370,7 @@ extension Engine {
         guard let address = s.address(for: route) else { return .failed("No \(Self.name(route)) address") }
         guard let url = address.shareURL(share) else {
             let message = "Couldn't mount \(share): the address \(address.host) isn't valid"
-            record(.error, s, message)
+            recordProblem(.error, s, message)
             return .failed(message)
         }
         do throws(MountError) {
@@ -377,7 +391,7 @@ extension Engine {
             return .authFailed
         } catch {
             let message = "Couldn't mount \(share): \(Self.describe(error))"
-            record(.error, s, message)
+            recordProblem(.error, s, message)
             return .failed(message)
         }
     }
@@ -481,7 +495,7 @@ extension Engine {
             case .notMounted?:
                 didForceUnmount(entry)  // a stalled normal unmount finished after all
             case let error?:
-                record(.error, s, "Couldn't force-unmount \(mountPoint): \(Self.describe(error))")
+                recordProblem(.error, s, "Couldn't force-unmount \(mountPoint): \(Self.describe(error))")
             }
         }
     }
@@ -556,6 +570,7 @@ extension Engine {
     /// Status when no actions may run (auto-reconnect off, or a refresh).
     private func passiveStatus(server s: Server, decided: Route, away: Bool, plan: [ReconcileAction],
                                hasMounts: Bool) -> ServerStatus {
+        if authLatched.contains(s.id) { return .authFailed }
         if decided == .none { return away ? .away : .waitingForNetwork }
         if plan.isEmpty { return hasMounts ? .connected(decided) : .idle }
         if !autoReconnect { return .paused }
@@ -589,7 +604,7 @@ extension Engine {
                 keychainRefused.insert(s.id)
                 record(.error, s, "\(Self.keychainError); LanLatch won't ask again until you reconnect or mount")
             } else {
-                record(.error, s, Self.keychainError)
+                recordProblem(.error, s, Self.keychainError)
             }
         }
         return result

@@ -59,11 +59,31 @@ public enum DiscoveryMerge {
     /// name (so Finder's saved `MyNAS` and the scan's `mynas.home.arpa` at 10.0.0.5 are one row).
     /// Unions sources, prefers non-nil name/model/port and a live entry's address, keeps insertion order.
     public static func merge(_ existing: [DiscoveredServer], _ new: DiscoveredServer) -> [DiscoveredServer] {
+        mergeTracking(existing, new).servers
+    }
+
+    /// `merge`, plus the id of the row `new` ended up in and the earlier ids of rows that became that row. A row's
+    /// id changes when a server known by name gains its IPv4, so a selection made under the old id must follow.
+    public static func mergeTracking(_ existing: [DiscoveredServer], _ new: DiscoveredServer)
+        -> (servers: [DiscoveredServer], id: DiscoveredServer.ID, replaced: Set<DiscoveredServer.ID>) {
         var result = existing
         guard let i = result.firstIndex(where: { isSameMachine($0, new) }) else {
             result.append(new)
-            return result
+            return (result, new.id, [])
         }
+        let oldID = result[i].id
+        absorb(new, into: &result, at: i)
+        let id = result[i].id
+        // Its new IPv4 may be another row's (a scan that found no name): that is the same machine, so one row.
+        if let j = result.indices.first(where: { $0 != i && result[$0].id == id }) {
+            let keep = min(i, j), drop = max(i, j)
+            absorb(result[drop], into: &result, at: keep)
+            result.remove(at: drop)
+        }
+        return (result, id, oldID == id ? [] : [oldID])
+    }
+
+    private static func absorb(_ new: DiscoveredServer, into result: inout [DiscoveredServer], at i: Int) {
         let wasLive = result[i].isLive
         result[i].sources.formUnion(new.sources)
         if !wasLive, new.isLive {
@@ -77,7 +97,6 @@ public enum DiscoveryMerge {
         result[i].port = result[i].port ?? new.port
         result[i].ipv4 = result[i].ipv4 ?? new.ipv4
         if isIPLiteral(result[i].host), !isIPLiteral(new.host) { result[i].host = new.host }
-        return result
     }
 
     static func isSameMachine(_ a: DiscoveredServer, _ b: DiscoveredServer) -> Bool {

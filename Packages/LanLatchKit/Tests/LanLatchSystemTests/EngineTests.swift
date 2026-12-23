@@ -169,13 +169,6 @@ private final class FakeSnapshot: SnapshotProviding, @unchecked Sendable {
     }
 }
 
-private struct ThrowingCredentials: CredentialStoring {
-    struct Failure: Error {}
-    func password(host: String, account: String) throws -> String? { throw Failure() }
-    func setPassword(_ pw: String, host: String, account: String) throws {}
-    func deletePassword(host: String, account: String) throws {}
-}
-
 /// Fails every read with a fixed Keychain status and counts the reads.
 private final class RefusingCredentials: CredentialStoring, @unchecked Sendable {
     private let lock = NSLock()
@@ -892,16 +885,18 @@ struct EngineTests {
     }
 
     @Test func keychainErrorSkipsMountWithoutLatching() async throws {
-        let h = try Harness(servers: [nas(account: .user(name: "alice"))], reachable: ["nas"],
-                            credentials: ThrowingCredentials())
+        let credentials = RefusingCredentials(status: errSecNotAvailable)
+        let h = try Harness(servers: [nas(account: .user(name: "alice"))], reachable: ["nas"], credentials: credentials)
         await h.engine.handle(.launch)
         #expect(h.mounter.mountCalls.isEmpty)
         let errors = await h.engine.activityEntries().filter { $0.kind == .error }
         #expect(errors.contains { $0.message == "Couldn't read the saved password from Keychain" })
         #expect(await h.engine.currentStatus()[serverID] != .authFailed)
+        let reads = credentials.reads
         await h.engine.handle(.healthCheck)
+        #expect(credentials.reads > reads)  // not latched: tried again
         let again = await h.engine.activityEntries().filter { $0.message == "Couldn't read the saved password from Keychain" }
-        #expect(again.count == 2)  // not latched: tried again
+        #expect(again.count == 1)  // but logged once
     }
 
     @Test func corruptStoreIsLoggedAndMovedAside() async throws {
@@ -1262,3 +1257,129 @@ struct NetworkWatcherTests {
     }
 }
 
+
+// MARK: - Order of user actions, removed shares, repeated failures
+
+extension EngineTests {
+    private static let slowID = UUID(uuidString: "00000000-0000-0000-0000-0000000000D4")!
+
+    /// Two servers; "nasx" is slow to unmount, so actions made meanwhile land in one batch.
+    private func withPendingBatch(_ actions: [@Sendable (Engine) async -> Void]) async throws -> Harness {
+        let slow = Server(id: Self.slowID, displayName: "Slow NAS", primary: ServerAddress(host: "nasx"), alternate: nil,
+                          account: .guest, shares: [Share(name: "X1", mountAtLaunch: true)])
+        let h = try Harness(servers: [nas(), slow], reachable: ["nas", "nasx"])
+        await h.engine.handle(.launch)
+        h.probe.set(["nas"])
+        h.mounter.setBusyOnNonForce(true)
+        let blocked = Task { await h.engine.handle(.healthCheck) }
+        #expect(await eventually { h.clock.activeSleepers == 1 })
+        var pending: [Task<Void, Never>] = []
+        for (i, action) in actions.enumerated() {
+            let engine = h.engine
+            pending.append(Task { await action(engine) })
+            #expect(await eventually { await h.engine.pendingWaiterCount == i + 1 })
+        }
+        h.mounter.setBusyOnNonForce(false)
+        h.clock.advance(by: .seconds(5))
+        await blocked.value
+        for t in pending { await t.value }
+        return h
+    }
+
+    @Test func mountAfterEjectWhileBusyEndsMounted() async throws {
+        let h = try await withPendingBatch([
+            { await $0.userEject(serverID: serverID, share: "A") },
+            { await $0.userMount(serverID: serverID, share: "A") },
+        ])
+        #expect(h.table.shares.contains("A"))
+        #expect(await h.engine.wantedShares()[serverID] == ["A", "B"])
+    }
+
+    @Test func ejectAfterMountWhileBusyEndsEjected() async throws {
+        let h = try await withPendingBatch([
+            { await $0.userMount(serverID: serverID, share: "A") },
+            { await $0.userEject(serverID: serverID, share: "A") },
+        ])
+        #expect(!h.table.shares.contains("A"))
+        #expect(await h.engine.wantedShares()[serverID] == ["B"])
+    }
+
+    @Test func ejectAfterMountAllWhileBusyEndsEjected() async throws {
+        let h = try await withPendingBatch([
+            { await $0.handle(.userMountAll) },
+            { await $0.userEject(serverID: serverID, share: "A") },
+        ])
+        #expect(!h.table.shares.contains("A"))
+        #expect(await h.engine.wantedShares()[serverID] == ["B"])
+    }
+
+    @Test func mountAllAfterEjectWhileBusyEndsMounted() async throws {
+        let h = try await withPendingBatch([
+            { await $0.userEject(serverID: serverID, share: "A") },
+            { await $0.handle(.userMountAll) },
+        ])
+        #expect(h.table.shares.contains("A"))
+    }
+
+    @Test func shareRemovedInSettingsIsNoLongerWanted() async throws {
+        let h = try Harness(servers: [nas()], reachable: ["nas"])
+        await h.engine.handle(.launch)
+        await h.engine.userMount(serverID: serverID, share: "B")
+        await h.engine.userEject(serverID: serverID, share: "B")
+        await h.engine.userMount(serverID: serverID, share: "B")
+        h.table.remove(mountPoint: "/Volumes/B")
+        var s = nas()
+        s.shares.removeAll { $0.name == "B" }
+        await h.engine.updateServers([s])
+        #expect(await h.engine.wantedShares()[serverID] == ["A"])
+        await h.engine.handle(.userMountAll)
+        #expect(await h.engine.wantedShares()[serverID] == ["A"])
+    }
+
+    @Test func sameFailureAtEveryHealthCheckIsLoggedOnce() async throws {
+        let h = try Harness(servers: [nas()], reachable: ["nas"])
+        h.mounter.setMountError(.shareNotFound)
+        await h.engine.handle(.launch)
+        func failures() async -> Int {
+            await h.engine.activityEntries().filter { $0.message == "Couldn't mount A: share not found" }.count
+        }
+        #expect(await failures() == 1)
+        for _ in 0..<5 { await h.engine.handle(.healthCheck) }
+        #expect(await failures() == 1)
+        // Still retried, and still shown as an error.
+        #expect(h.mounter.mountCalls.filter { $0 == "smb://nas/A" }.count == 6)
+        #expect(await h.engine.currentStatus()[serverID] == .error("Couldn't mount B: share not found"))
+        // A user's own retry always gets an answer in the log.
+        await h.engine.handle(.userReconnect)
+        #expect(await failures() == 2)
+        // Fixed, then broken again: news.
+        h.mounter.setMountError(nil)
+        await h.engine.handle(.healthCheck)
+        h.mounter.setMountError(.shareNotFound)
+        h.probe.set([])
+        await h.engine.handle(.pathChanged)
+        h.probe.set(["nas"])
+        await h.engine.handle(.healthCheck)
+        #expect(await failures() == 3)
+    }
+
+    /// Sign-in rejected for one share must not leave the server's other volumes hanging Finder once it is gone.
+    @Test func deadMountsOfALatchedServerAreStillCleared() async throws {
+        let h = try Harness(servers: [nas()], reachable: ["nas"])
+        _ = h.table.add(host: "nas", share: "A")
+        h.mounter.setMountError(.authFailed)
+        await h.engine.handle(.launch)
+        #expect(await h.engine.currentStatus()[serverID] == .authFailed)
+        #expect(h.mounter.mountCalls == ["smb://nas/B"])
+
+        // Still answering: nothing is touched and sign-in isn't retried.
+        await h.engine.handle(.healthCheck)
+        #expect(h.mounter.unmountCalls.isEmpty)
+
+        h.probe.set([])
+        await h.engine.handle(.pathChanged)
+        #expect(h.table.shares.isEmpty)
+        #expect(h.mounter.mountCalls == ["smb://nas/B"])
+        #expect(await h.engine.currentStatus()[serverID] == .authFailed)
+    }
+}

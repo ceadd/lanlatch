@@ -161,28 +161,15 @@ public struct Updater: Sendable {
         guard FileManager.default.isWritableFile(atPath: parent.path) else {
             throw .cannotInstall("LanLatch can't write to \(parent.path). Move it to your Applications folder.")
         }
-        let script = """
-        pid="$1"; new="$2"; target="$3"; work="$4"
-        while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
-        backup="$target.old-$$"
-        mv "$target" "$backup" || exit 1
-        if /usr/bin/ditto "$new" "$target"; then
-          rm -rf "$backup"
-        else
-          rm -rf "$target"; mv "$backup" "$target"
-        fi
-        /usr/bin/xattr -dr com.apple.quarantine "$target" 2>/dev/null
-        [ -n "$work" ] && rm -rf "$work"
-        /usr/bin/open "$target"
-        """
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         // The download folder (…/LanLatchUpdate-<id>/unpacked/LanLatch.app), removed after the copy; only when
         // the path has that shape, so nothing else is ever deleted.
         let work = newApp.deletingLastPathComponent().deletingLastPathComponent()
         let workPath = work.lastPathComponent.hasPrefix(workPrefix) ? work.path : ""
-        process.arguments = ["-c", script, "lanlatch-update",
-                             String(ProcessInfo.processInfo.processIdentifier), newApp.path, target.path, workPath]
+        process.arguments = ["-c", swapScript, "lanlatch-update",
+                             String(ProcessInfo.processInfo.processIdentifier), newApp.path, target.path, workPath,
+                             "/usr/bin/open"]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
@@ -192,6 +179,25 @@ public struct Updater: Sendable {
             throw .cannotInstall(error.localizedDescription)
         }
     }
+
+    /// Arguments: the process to wait for, the new app, the app to replace, the download folder ("" for none) and
+    /// the tool that opens the result. Whatever fails, an app is opened at the end: LanLatch has already quit, so
+    /// giving up silently would leave the user without it.
+    static let swapScript = """
+        pid="$1"; new="$2"; target="$3"; work="$4"; open="$5"
+        while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+        backup="$target.old-$$"
+        if mv "$target" "$backup"; then
+          if /usr/bin/ditto "$new" "$target"; then
+            rm -rf "$backup"
+          else
+            rm -rf "$target"; mv "$backup" "$target"
+          fi
+        fi
+        /usr/bin/xattr -dr com.apple.quarantine "$target" 2>/dev/null
+        [ -n "$work" ] && rm -rf "$work"
+        "$open" "$target"
+        """
 
     @discardableResult
     private static func run(_ tool: String, _ args: [String]) -> Int32 {

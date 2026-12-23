@@ -23,15 +23,19 @@ final class AppModel {
         case idle, checking, upToDate
         case available(GitHubRelease)
         case installing
+        /// Installing this release failed; it can be tried again.
+        case installFailed(GitHubRelease, String)
         case failed(String)
     }
 
     var updateState: UpdateState = .idle
     var autoCheckUpdates: Bool { didSet { defaults.set(autoCheckUpdates, forKey: Key.autoCheckUpdates) } }
-    /// The newer release found by the last check, if any.
+    /// The newer release found by the last check, if any (also after a failed try to install it).
     var availableUpdate: GitHubRelease? {
-        if case .available(let r) = updateState { return r }
-        return nil
+        switch updateState {
+        case .available(let r), .installFailed(let r, _): r
+        default: nil
+        }
     }
 
     var servers: [Server]
@@ -345,6 +349,7 @@ final class AppModel {
         do {
             let release = try await Updater().latestRelease()
             defaults.set(Date().timeIntervalSince1970, forKey: Key.lastUpdateCheck)
+            if case .installing = updateState { return }  // Install was clicked while GitHub was answering
             if release.isUpdate(over: current) {
                 updateState = .available(release)
                 if !userInitiated, defaults.string(forKey: Key.notifiedUpdateTag) != release.tag {
@@ -369,7 +374,7 @@ final class AppModel {
             try Updater.installAndRelaunch(app)
             NSApp.terminate(nil)
         } catch {
-            updateState = .failed(error.description)
+            updateState = .installFailed(release, error.description)
         }
     }
 

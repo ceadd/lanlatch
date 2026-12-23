@@ -69,4 +69,10 @@ struct MounterTests {
             #expect(error == .busy)
         }
     }
+
+    @Test func unmountThatNeverAnswersTimesOut() async {
+        #expect(await Mounter.firstAnswer(within: .milliseconds(50)) { _ in } == .timedOut)
+        #expect(await Mounter.firstAnswer(within: .seconds(5)) { $0(nil) } == nil)
+        #expect(await Mounter.firstAnswer(within: .seconds(5)) { $0(.busy) } == .busy)
+    }
 }

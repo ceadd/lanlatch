@@ -98,6 +98,12 @@ struct GeneralView: View {
             } label: {
                 Text("Version \(release.version?.description ?? release.tag) is available")
             }
+        case .installFailed(_, let message):
+            LabeledContent {
+                Button("Try Again") { Task { await model.installUpdate() } }
+            } label: {
+                Text(message).foregroundStyle(Palette.red)
+            }
         case .installing:
             LabeledContent("Downloading and installing…") { ProgressView().controlSize(.small) }
         case .checking:

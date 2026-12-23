@@ -57,7 +57,7 @@ struct AddServerSheet: View {
                 Spacer()
                 Button("Scan again") { form.startDiscovery() }
                     .controlSize(.small)
-                    .disabled(form.isDiscovering && (form.isRunning(.bonjour) || form.isRunning(.scan) || form.isRunning(.recent)))
+                    .disabled(form.isDiscovering)
             }
             if form.localNetwork == .denied { LocalNetworkBlockedBanner { form.startDiscovery() } }
         }

@@ -210,7 +210,12 @@ struct ServerDetailView: View {
         if model.isDemo {
             hasSavedPassword = true
         } else if case .user(let name) = server.account {
-            hasSavedPassword = ((try? credentials.password(host: server.primary.host, account: name)) ?? nil) != nil
+            // Attributes only: reading the password just to say it exists made macOS ask for Keychain access after
+            // an update. Either address counts, as when mounting.
+            let hosts = [server.primary.host] + (server.alternate.map { [$0.address.host] } ?? [])
+            hasSavedPassword = KeychainCredentialStore.smbSavedLogins().contains { login in
+                login.account == name && hosts.contains { $0.caseInsensitiveCompare(login.host) == .orderedSame }
+            }
         } else {
             hasSavedPassword = false
         }

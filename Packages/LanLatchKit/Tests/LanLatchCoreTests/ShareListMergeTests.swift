@@ -22,4 +22,11 @@ struct ShareListMergeTests {
         let result = ShareListMerge.merge(existing: [], fresh: ["A", "A", "B"])
         #expect(result.shares.map(\.name) == ["A", "B"])
     }
+
+    @Test func nameThatOnlyChangedCaseIsTheSameShare() {
+        let existing = [Share(name: "media", mountAtLaunch: true)]
+        let result = ShareListMerge.merge(existing: existing, fresh: ["Media"])
+        #expect(result.shares == existing)
+        #expect(result.missing.isEmpty)
+    }
 }

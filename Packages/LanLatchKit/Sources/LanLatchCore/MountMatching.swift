@@ -103,6 +103,13 @@ public struct WantedSet: Sendable, Equatable {
         shares = shares.filter { !ShareName.same($0, share) }
     }
 
+    /// Forgets every share that isn't in `configured` (removed in Settings).
+    public mutating func keep(only configured: [Share]) {
+        func known(_ name: String) -> Bool { configured.contains { ShareName.same($0.name, name) } }
+        shares = shares.filter(known)
+        manuallyMounted = manuallyMounted.filter(known)
+    }
+
     public mutating func resetForMountAll(_ s: Server) {
         shares = Set(s.shares.filter(\.mountAtLaunch).map(\.name)).union(manuallyMounted)
     }

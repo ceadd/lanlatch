@@ -11,7 +11,7 @@ final class AddServerModel {
     var localNetwork: LocalNetworkStatus = .unknown
     var progress: [DiscoverySource: Double] = [:]
     var selected: DiscoveredServer.ID? {
-        didSet { if selected != oldValue { selectionChanged() } }
+        didSet { if selected != oldValue, !followingSelection { selectionChanged() } }
     }
 
     var manualInput = ""
@@ -31,6 +31,10 @@ final class AddServerModel {
     var isListing = false
     var didList = false
 
+    /// Set while `selected` follows its row to a new id: the same server, so what was typed stays.
+    @ObservationIgnored private var followingSelection = false
+    /// Changes with every new choice of server, to drop a share listing that answers too late.
+    @ObservationIgnored private var selectionCount = 0
     @ObservationIgnored private var lastUserName = ""
     @ObservationIgnored private var typedPorts: [DiscoveredServer.ID: Int] = [:]
     @ObservationIgnored private var discoveryTask: Task<Void, Never>?
@@ -60,9 +64,10 @@ final class AddServerModel {
 
     var selectedServer: DiscoveredServer? { found.first { $0.id == selected } }
 
-    var isDiscovering: Bool { discoveryTask != nil }
+    /// Any of the three searches is still going.
+    var isDiscovering: Bool { [.bonjour, .scan, .recent].contains(where: isRunning) }
 
-    func isRunning(_ source: DiscoverySource) -> Bool { isDiscovering && progress[source] != 1 }
+    func isRunning(_ source: DiscoverySource) -> Bool { progress[source] != 1 && discoveryTask != nil }
 
     func count(_ source: DiscoverySource) -> Int { found.filter { $0.sources.contains(source) }.count }
 
@@ -142,8 +147,25 @@ final class AddServerModel {
 
     private func apply(_ event: DiscoveryEvent) {
         guard !Task.isCancelled else { return }
-        if let server = event.server { found = DiscoveryMerge.merge(found, server) }
+        if let server = event.server { add(found: server) }
         if let p = event.progress { progress[p.source] = max(progress[p.source] ?? 0, p.fraction) }
+    }
+
+    /// Merges `server` into the list and returns its row's id. The selection and a typed port follow a row whose id
+    /// changes (a server used before that the scan now finds), instead of the choice vanishing mid-sign-in.
+    @discardableResult
+    private func add(found server: DiscoveredServer) -> DiscoveredServer.ID {
+        let merged = DiscoveryMerge.mergeTracking(found, server)
+        found = merged.servers
+        for old in merged.replaced {
+            if let port = typedPorts.removeValue(forKey: old) { typedPorts[merged.id] = port }
+            if selected == old {
+                followingSelection = true
+                selected = merged.id
+                followingSelection = false
+            }
+        }
+        return merged.id
     }
 
     private func finish(_ source: DiscoverySource) {
@@ -168,9 +190,10 @@ final class AddServerModel {
             let host = parsed.address.host
             let entry = DiscoveredServer(ipv4: Self.isIPv4(host) ? host : nil, host: host,
                                          port: parsed.address.port, sources: [.manual])
-            found = DiscoveryMerge.merge(found, entry)
-            if let port = parsed.address.port { typedPorts[entry.id] = port }
-            selected = entry.id
+            // The row may go by another id: the server may already be in the list under its IP address.
+            let id = add(found: entry)
+            if let port = parsed.address.port { typedPorts[id] = port }
+            selected = id
         }
     }
 
@@ -178,7 +201,7 @@ final class AddServerModel {
 
     func signInAndList() async {
         guard let server = selectedServer else { return }
-        let id = server.id
+        let choice = selectionCount
         let requestAccount = account
         let requestPassword = password
         isListing = true
@@ -203,13 +226,13 @@ final class AddServerModel {
         }
         do {
             let names = try await lister.listShares(address: target, account: requestAccount, password: pw)
-            guard selected == id, account == requestAccount, password == requestPassword else { return }
+            guard selectionCount == choice, account == requestAccount, password == requestPassword else { return }
             shares = names.map { Share(name: $0, mountAtLaunch: true) }
             didList = true
             verifiedPassword = pw
             if names.isEmpty { listError = "Signed in, but no shares are available for this account" }
         } catch {
-            guard selected == id, account == requestAccount, password == requestPassword else { return }
+            guard selectionCount == choice, account == requestAccount, password == requestPassword else { return }
             shares = []
             didList = false
             switch error {
@@ -277,6 +300,7 @@ final class AddServerModel {
     }
 
     private func selectionChanged() {
+        selectionCount += 1
         shares = []
         didList = false
         listError = nil

@@ -5,6 +5,7 @@ import LanLatchCore
 extension Engine {
     func evaluate(_ batch: Batch, networkEvent: Bool) async {
         resolveCache = [:]
+        quietRepeats = false
         let (removed, readdressed, turnedOn) = applyPendingServerList()
 
         var causes = batch.causes
@@ -25,13 +26,17 @@ extension Engine {
                 causes.insert(.refresh)
             }
         }
-        for (id, share) in batch.userEjects {
-            guard let s = servers.first(where: { $0.id == id }) else { continue }
-            wanted[id, default: .initial(s)].userEjected(share)
+        func dropEjected(afterReset: Bool) {
+            for eject in batch.userEjects where eject.afterReset == afterReset {
+                guard let s = servers.first(where: { $0.id == eject.serverID }) else { continue }
+                wanted[s.id, default: .initial(s)].userEjected(eject.share)
+            }
         }
+        dropEjected(afterReset: false)
         if !causes.isDisjoint(with: [.userMountAll, .userReconnect]) {
             for s in servers { wanted[s.id, default: .initial(s)].resetForMountAll(s) }
         }
+        dropEjected(afterReset: true)
         // A user action (Reconnect, Mount all, a Settings save, a mount) lifts the Keychain back-off.
         if !causes.isDisjoint(with: [.userMountAll, .userReconnect, .serversChanged]) {
             keychainRefused.removeAll()
@@ -50,12 +55,15 @@ extension Engine {
         let snapshot = await snapshotProvider.snapshot(needsSSID: needsSSID)
         await unmountRemoved(removed)
         await unmountOldAddresses(readdressed)
-        await performEjects(batch.userEjects)
+        // An eject followed by "Mount all" is wanted again: leave its volume alone.
+        await performEjects(batch.userEjects.filter { wanted[$0.serverID]?.contains($0.share) != true }
+            .map { ($0.serverID, $0.share) })
         for (id, share) in manualMounts {
             guard let s = servers.first(where: { $0.id == id }) else { continue }
             await mountManually(share: share, server: s, snapshot: snapshot)
         }
 
+        quietRepeats = targeted.isEmpty && causes.isSubset(of: [.healthCheck, .refresh])
         let table = mountTable.smbMounts(ownedMountPoints: Set(owned.keys))
         let current = servers
         await withTaskGroup(of: Void.self) { group in
@@ -92,6 +100,8 @@ extension Engine {
                     authLatched.remove(s.id)
                     statuses[s.id] = nil
                 }
+                // A share removed in Settings is no longer wanted; left in, it would count as missing forever.
+                if previous.shares != s.shares { wanted[s.id]?.keep(only: s.shares) }
                 let wasOn = Set(previous.shares.filter(\.mountAtLaunch).map(\.name))
                 for share in s.shares where share.mountAtLaunch && !wasOn.contains(share.name) {
                     wanted[s.id, default: .initial(previous)].want(share.name)
@@ -111,6 +121,8 @@ extension Engine {
             keychainRefused.remove(s.id)
             resolvedHosts[s.id] = nil
             lastReachability[s.id] = nil
+            problems[s.id] = nil
+            previousProblems[s.id] = nil
             wifiRuleServers.remove(s.id)
             lastSeen = lastSeen.filter { $0.value.serverID != s.id }
         }

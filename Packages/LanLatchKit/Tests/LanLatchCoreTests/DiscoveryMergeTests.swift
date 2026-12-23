@@ -72,4 +72,32 @@ struct DiscoveryMergeTests {
         let bonjour = DiscoveredServer(name: "My NAS", ipv4: "10.0.0.7", host: "10.0.0.7", sources: [.bonjour])
         #expect(DiscoveryMerge.merge([saved], bonjour).count == 1)
     }
+
+    @Test func trackingReportsARowsNewID() {
+        let saved = DiscoveredServer(host: "MyNAS", sources: [.recent])
+        let live = DiscoveredServer(name: "mynas", ipv4: "10.0.0.5", host: "mynas.home.arpa", sources: [.scan])
+        let merged = DiscoveryMerge.mergeTracking([saved], live)
+        #expect(merged.id == "10.0.0.5")
+        #expect(merged.replaced == ["mynas"])
+    }
+
+    @Test func trackingFindsATypedNameInItsExistingRow() {
+        let live = DiscoveredServer(name: "mynas", ipv4: "10.0.0.5", host: "mynas.local", sources: [.scan])
+        let typed = DiscoveredServer(host: "mynas.local", sources: [.manual])
+        let merged = DiscoveryMerge.mergeTracking([live], typed)
+        #expect(merged.servers.count == 1)
+        #expect(merged.id == "10.0.0.5")
+        #expect(merged.replaced.isEmpty)
+    }
+
+    @Test func aRowThatGainsAnotherRowsAddressBecomesOneRow() {
+        let saved = DiscoveredServer(host: "mynas", sources: [.recent])
+        let nameless = DiscoveredServer(ipv4: "10.0.0.5", host: "10.0.0.5", sources: [.scan])
+        let bonjour = DiscoveredServer(name: "MyNAS", ipv4: "10.0.0.5", host: "mynas.local", sources: [.bonjour])
+        let merged = DiscoveryMerge.mergeTracking([saved, nameless], bonjour)
+        #expect(merged.servers.map(\.id) == ["10.0.0.5"])
+        #expect(merged.servers.first?.sources == [.recent, .scan, .bonjour])
+        #expect(merged.servers.first?.host == "mynas.local")
+        #expect(merged.replaced == ["mynas"])
+    }
 }

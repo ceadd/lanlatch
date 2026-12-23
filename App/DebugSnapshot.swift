@@ -63,6 +63,16 @@ enum DebugSnapshot {
                appearance: .aqua, to: out.appendingPathComponent("settings-trouble-light.png"))
         render(SettingsView(model: model, initialSelection: .general), size: settingsSize,
                appearance: .aqua, to: out.appendingPathComponent("settings-general-trouble-light.png"))
+        if let release = model.availableUpdate {
+            model.updateState = .installing
+            render(MenuBarView(model: model), size: nil, appearance: .aqua,
+                   to: out.appendingPathComponent("menu-installing-light.png"))
+            model.updateState = .installFailed(release, "The download didn't check out: its checksum doesn't match the release")
+            render(MenuBarView(model: model), size: nil, appearance: .darkAqua,
+                   to: out.appendingPathComponent("menu-install-failed-dark.png"))
+            render(SettingsView(model: model, initialSelection: .general), size: settingsSize,
+                   appearance: .aqua, to: out.appendingPathComponent("settings-install-failed-light.png"))
+        }
         DemoData.empty(model)
         render(MenuBarView(model: model), size: nil, appearance: .aqua,
                to: out.appendingPathComponent("menu-empty-light.png"))

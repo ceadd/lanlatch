@@ -66,7 +66,19 @@ public actor Engine {
     struct Batch {
         var causes: Set<Cause> = []
         var userMounts: [(serverID: UUID, share: String)] = []
-        var userEjects: [(serverID: UUID, share: String)] = []
+        /// `afterReset`: asked for after a "Mount all" or "Reconnect" in this batch, so it outranks that reset.
+        var userEjects: [(serverID: UUID, share: String, afterReset: Bool)] = []
+
+        /// A mount and an eject of the same share cancel out: the last one asked for wins.
+        mutating func addMount(_ id: UUID, _ share: String) {
+            userEjects.removeAll { $0.serverID == id && ShareName.same($0.share, share) }
+            userMounts.append((id, share))
+        }
+
+        mutating func addEject(_ id: UUID, _ share: String) {
+            userMounts.removeAll { $0.serverID == id && ShareName.same($0.share, share) }
+            userEjects.append((id, share, !causes.isDisjoint(with: [.userMountAll, .userReconnect])))
+        }
     }
 
     /// What one evaluation may do, decided once the batch starts.
@@ -139,6 +151,11 @@ public actor Engine {
     /// Set while an evaluation runs; logged before its first entry, dropped if it logs nothing.
     var pendingEvaluationNote: String?
     var logDirty = false
+    /// Failures met at each server's last evaluation, so one that repeats at every health check is logged once.
+    var problems: [UUID: Set<String>] = [:]
+    var previousProblems: [UUID: Set<String>] = [:]
+    /// The running evaluation is only a health check: failures already logged last time aren't logged again.
+    var quietRepeats = false
     private var saveFailureLogged = false
 
     // Serialization
@@ -225,12 +242,12 @@ public actor Engine {
 
     /// Adds `share` to the wanted set and mounts it. With auto-reconnect off only that share is touched.
     public func userMount(serverID: UUID, share: String) async {
-        await waitFor { $0.merge { $0.userMounts.append((serverID, share)) } }
+        await waitFor { $0.merge { $0.addMount(serverID, share) } }
     }
 
     /// Removes `share` from the wanted set and unmounts it (never forced).
     public func userEject(serverID: UUID, share: String) async {
-        await waitFor { $0.merge { $0.userEjects.append((serverID, share)); $0.causes.insert(.refresh) } }
+        await waitFor { $0.merge { $0.addEject(serverID, share); $0.causes.insert(.refresh) } }
     }
 
     /// Replaces the server list (the caller persists it). Applied by the serialized loop: a changed account
@@ -439,6 +456,13 @@ public actor Engine {
         }
         append(ActivityEntry(serverName: server?.displayName, kind: kind, message: message,
                              notification: notification, route: route, shareCount: shareCount))
+    }
+
+    /// Logs a failure that is retried at every health check, once instead of every minute.
+    func recordProblem(_ kind: ActivityEntry.Kind, _ server: Server, _ message: String) {
+        problems[server.id, default: []].insert(message)
+        if quietRepeats, previousProblems[server.id]?.contains(message) == true { return }
+        record(kind, server, message)
     }
 
     private func append(_ entry: ActivityEntry) {

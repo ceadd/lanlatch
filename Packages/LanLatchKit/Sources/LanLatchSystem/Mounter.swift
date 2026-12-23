@@ -17,6 +17,10 @@ public struct Mounter: Mounting {
     /// A mount request still pending after this long is cancelled and reported as `.timedOut`.
     static let mountTimeout: DispatchTimeInterval = .seconds(30)
 
+    /// A normal unmount still pending after this long is reported as `.timedOut`. The engine does one thing at a
+    /// time, so an unmount that never answers (a server that just died) must not hold up every other server.
+    static let unmountTimeout: DispatchTimeInterval = .seconds(30)
+
     public init() {}
 
     public func mount(_ url: URL, account: Account, password: String?) async throws(MountError) -> String {
@@ -91,13 +95,24 @@ public struct Mounter: Mounting {
             return
         }
         let url = URL(fileURLWithPath: mountPoint)
-        let failure: Int32? = await withCheckedContinuation { cont in
+        let failure = await Self.firstAnswer(within: Self.unmountTimeout) { answer in
             FileManager.default.unmountVolume(at: url, options: [.withoutUI]) { error in
-                guard let error else { cont.resume(returning: nil); return }
-                cont.resume(returning: Self.errnoValue(of: error as NSError))
+                answer(error.map { Self.mapUnmountErrno(Self.errnoValue(of: $0 as NSError)) })
             }
         }
-        if let failure { throw Self.mapUnmountErrno(failure) }
+        if let failure { throw failure }
+    }
+
+    /// The error `start` reports (nil: success), or `.timedOut` when it hasn't reported within `timeout`.
+    static func firstAnswer(within timeout: DispatchTimeInterval,
+                            _ start: (@escaping @Sendable (MountError?) -> Void) -> Void) async -> MountError? {
+        let result: Result<String, MountError> = await withCheckedContinuation { cont in
+            let gate = ResumeOnce(cont)
+            unmountQueue.asyncAfter(deadline: .now() + timeout) { gate.resume(.failure(.timedOut)) }
+            start { error in gate.resume(error.map { .failure($0) } ?? .success("")) }
+        }
+        if case .failure(let error) = result { return error }
+        return nil
     }
 
     /// Observed for a busy volume: NSCocoaErrorDomain 769 (NSFileManagerUnmountBusyError) with underlying
