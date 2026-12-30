@@ -5,6 +5,8 @@ import LanLatchCore
 extension Engine {
     func evaluate(_ batch: Batch, networkEvent: Bool) async {
         resolveCache = [:]
+        restoreOwnMounts()
+        let answered = Set(keychainReads.values.filter(\.finished).map(\.id))
         quietRepeats = false
         let (removed, readdressed, turnedOn) = applyPendingServerList()
 
@@ -30,6 +32,7 @@ extension Engine {
             for eject in batch.userEjects where eject.afterReset == afterReset {
                 guard let s = servers.first(where: { $0.id == eject.serverID }) else { continue }
                 wanted[s.id, default: .initial(s)].userEjected(eject.share)
+                waitingMounts[s.id] = waitingMounts[s.id]?.filter { !ShareName.same($0, eject.share) }
             }
         }
         dropEjected(afterReset: false)
@@ -43,6 +46,8 @@ extension Engine {
         }
         keychainRefused.subtract(targeted)
         keychainRefused.subtract(manualMounts.map(\.serverID))
+        let byUser = !targeted.isEmpty
+        targeted.formUnion(batch.retry.subtracting(authLatched))
         noteWiFiRules()
         let labels = Cause.allCases.filter { causes.contains($0) && $0 != .refresh && $0 != .healthCheck }
         if !labels.isEmpty {
@@ -63,7 +68,7 @@ extension Engine {
             await mountManually(share: share, server: s, snapshot: snapshot)
         }
 
-        quietRepeats = targeted.isEmpty && causes.isSubset(of: [.healthCheck, .refresh])
+        quietRepeats = !byUser && causes.isSubset(of: [.healthCheck, .refresh])
         let table = mountTable.smbMounts(ownedMountPoints: Set(owned.keys))
         let current = servers
         await withTaskGroup(of: Void.self) { group in
@@ -71,7 +76,10 @@ extension Engine {
                 group.addTask { await self.evaluate(server: server, snapshot: snapshot, table: table, plan: plan) }
             }
         }
+        // An answer nobody needed any more: don't keep the password in memory.
+        keychainReads = keychainReads.filter { !answered.contains($0.value.id) }
         publishMounts()
+        saveOwnMounts()
         saveLog()
     }
 
@@ -124,6 +132,11 @@ extension Engine {
             problems[s.id] = nil
             previousProblems[s.id] = nil
             wifiRuleServers.remove(s.id)
+            waitingToAct.remove(s.id)
+            waitingMounts[s.id] = nil
+            announcedSwitch[s.id] = nil
+            keychainReads[s.id] = nil
+            slowUnmounts = slowUnmounts.filter { $0.value != s.id }
             lastSeen = lastSeen.filter { $0.value.serverID != s.id }
         }
         servers = newServers
@@ -186,6 +199,7 @@ extension Engine {
                     didUnmount(m.mountPoint)
                     record(.unmount, server, "Ejected \(share)")
                 } catch {
+                    if error == .timedOut { slowUnmounts[m.mountPoint] = serverID }
                     record(.error, server, "Couldn't eject \(share): \(Self.describe(error))")
                 }
             }

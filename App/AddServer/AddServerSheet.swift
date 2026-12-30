@@ -24,6 +24,7 @@ struct AddServerSheet: View {
                 Divider()
                 signInColumn
             }
+            .disabled(form.isAdding)
         }
         .frame(width: 980, height: 620)
         .onAppear {
@@ -33,7 +34,7 @@ struct AddServerSheet: View {
             #endif
             form.startDiscovery()
         }
-        .onDisappear { form.stopDiscovery() }
+        .onDisappear { form.cancelled = true; form.stopDiscovery() }
     }
 
     // MARK: Header and chips
@@ -231,18 +232,21 @@ struct AddServerSheet: View {
     private var footer: some View {
         HStack {
             Spacer()
-            Button("Cancel") { form.stopDiscovery(); dismiss() }
+            if form.isAdding { ProgressView().controlSize(.small) }
+            Button("Cancel") { form.cancelled = true; form.stopDiscovery(); dismiss() }
                 .keyboardShortcut(.cancelAction)
             Button(AddServerCopy.addButtonTitle(shareCount: form.selectedShareCount)) {
-                if let id = form.add(save: { app.save($0) }) {
-                    onAdded(id)
-                    dismiss()
+                Task {
+                    if let id = await form.add(save: { app.save($0) }) {
+                        onAdded(id)
+                        dismiss()
+                    }
                 }
             }
             .keyboardShortcut(.defaultAction)
             .buttonStyle(.borderedProminent)
             .tint(Palette.blue)
-            .disabled(!form.canAdd)
+            .disabled(!form.canAdd || form.isAdding)
         }
     }
 }

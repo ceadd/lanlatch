@@ -30,6 +30,10 @@ final class AddServerModel {
     var listError: String?
     var isListing = false
     var didList = false
+    /// The password is being saved; nothing can be changed until then.
+    var isAdding = false
+    /// The sheet was closed.
+    @ObservationIgnored var cancelled = false
 
     /// Set while `selected` follows its row to a new id: the same server, so what was typed stays.
     @ObservationIgnored private var followingSelection = false
@@ -213,9 +217,11 @@ final class AddServerModel {
             if requestPassword.isEmpty {
                 // Use the saved login: ours under the address, else Finder's under any of the server's names.
                 let hosts = [target.host] + (savedLogin.map { $0.account == name ? [$0.host] : [] } ?? [])
-                for host in hosts where pw == nil {
-                    pw = (try? credentials.password(host: host, account: name)) ?? nil
+                let credentials = self.credentials
+                pw = await KeychainWork.run {
+                    hosts.lazy.compactMap { (try? credentials.password(host: $0, account: name)) ?? nil }.first
                 }
+                guard selectionCount == choice, account == requestAccount, password == requestPassword else { return }
                 guard pw != nil else {
                     listError = "Enter the password for \(name). No saved password was found."
                     return
@@ -258,16 +264,22 @@ final class AddServerModel {
     }
 
     /// Saves a typed password to the Keychain (never deletes), then hands the server to `save`.
-    func add(save: (Server) -> Void) -> UUID? {
-        guard canAdd else { return nil }
+    func add(save: (Server) -> Void) async -> UUID? {
+        guard canAdd, !isAdding else { return nil }
         let server = makeServer()
         // Store the password that worked under the server's address, so mounting finds it.
         let toSave = password.isEmpty ? verifiedPassword : password
-        if case .user(let name) = account, let toSave, !toSave.isEmpty,
-           ((try? credentials.password(host: server.primary.host, account: name)) ?? nil) != toSave {
-            do {
-                try credentials.setPassword(toSave, host: server.primary.host, account: name)
-            } catch {
+        if case .user(let name) = account, let toSave, !toSave.isEmpty {
+            // Off the main thread: macOS may ask for Keychain access first.
+            isAdding = true
+            defer { isAdding = false }
+            let credentials = self.credentials, host = server.primary.host
+            let saved = await KeychainWork.run { () -> Bool in
+                if ((try? credentials.password(host: host, account: name)) ?? nil) == toSave { return true }
+                return (try? credentials.setPassword(toSave, host: host, account: name)) != nil
+            }
+            guard !cancelled else { return nil }
+            if !saved {
                 listError = "Couldn't save the password to the Keychain"
                 return nil
             }

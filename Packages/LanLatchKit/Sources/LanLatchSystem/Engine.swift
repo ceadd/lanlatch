@@ -23,6 +23,7 @@ public actor Engine {
     /// Probes a route that was answering must fail in a row before its mounts count as dead.
     static let probeAttempts = 3
     static let forceUnmountDelay: Duration = .seconds(5)
+    static let recheckDelay: Duration = .seconds(2)
 
     /// Why an evaluation runs.
     enum Cause: Hashable, CaseIterable {
@@ -68,6 +69,8 @@ public actor Engine {
         var userMounts: [(serverID: UUID, share: String)] = []
         /// `afterReset`: asked for after a "Mount all" or "Reconnect" in this batch, so it outranks that reset.
         var userEjects: [(serverID: UUID, share: String, afterReset: Bool)] = []
+        /// Servers whose earlier evaluation had to wait for something that is done now (see `resume`).
+        var retry: Set<UUID> = []
 
         /// A mount and an eject of the same share cancel out: the last one asked for wins.
         mutating func addMount(_ id: UUID, _ share: String) {
@@ -120,6 +123,8 @@ public actor Engine {
     let resolver: any HostResolving
     let activityLogURL: URL
     let requestWiFiAuthorization: @Sendable () -> Void
+    let timing: EngineTiming
+    let time: AwakeTime
 
     /// When false, only launch and user actions mount or unmount; other triggers update status only.
     public private(set) var autoReconnect = true
@@ -158,13 +163,33 @@ public actor Engine {
     var quietRepeats = false
     private var saveFailureLogged = false
 
+    /// Time asleep at the last look, and until when (time awake) mounts that don't answer are given a chance.
+    var lastAsleep: Duration
+    var settlingUntil: Duration?
+    var recheckScheduled = false
+    /// Normal unmounts that hadn't finished within the limit. When such a volume goes, LanLatch did it, not the user.
+    var slowUnmounts: [String: UUID] = [:]
+    /// Keychain reads in flight, one per server: a second one would put a second prompt on the screen.
+    var keychainReads: [UUID: KeychainRead] = [:]
+    /// Servers that go on, and shares mounted by hand, once a Keychain answer or a forced unmount arrives.
+    var waitingToAct: Set<UUID> = []
+    var waitingMounts: [UUID: Set<String>] = [:]
+    /// Forced unmounts nobody waits for any more; their server is resumed when they finish.
+    var backgroundForces: Set<UUID> = []
+    /// "Switching…" was logged for this route and the switch hasn't finished.
+    var announcedSwitch: [UUID: Route] = [:]
+    /// Mounts saved by the previous run, until the first evaluation has matched them.
+    var restorable: [SavedMount]?
+    var savedMounts: [SavedMount] = []
+    let ownMountsURL: URL
+
     // Serialization
     private var running = false
     private var pending: Batch?
     private var pendingWaiters: [CheckedContinuation<Void, Never>] = []
     /// Latest list from `updateServers`, applied by the loop before the next evaluation.
     var pendingServerList: [Server]?
-    private var networkEventSinceLastEval = false
+    var networkEventSinceLastEval = false
     private var triggerTask: Task<Void, Never>?
 
     // Subscribers
@@ -178,6 +203,7 @@ public actor Engine {
                 triggers: any TriggerSource, clock: any Clock<Duration>,
                 resolver: any HostResolving = SystemHostResolver(),
                 activityLogURL: URL = ActivityLog.defaultURL,
+                timing: EngineTiming = EngineTiming(), time: AwakeTime = .system,
                 requestWiFiAuthorization: @escaping @Sendable () -> Void = {}) {
         self.credentials = credentials
         self.probe = probe
@@ -189,6 +215,13 @@ public actor Engine {
         self.resolver = resolver
         self.activityLogURL = activityLogURL
         self.requestWiFiAuthorization = requestWiFiAuthorization
+        self.timing = timing
+        self.time = time
+        lastAsleep = time.asleep()
+        ownMountsURL = activityLogURL.deletingLastPathComponent().appendingPathComponent("mounts.json")
+        let previous = SavedMount.load(from: ownMountsURL)
+        restorable = previous
+        savedMounts = previous
         var log = ActivityLog.load(from: activityLogURL)
         var loaded: [Server] = []
         do {
@@ -348,12 +381,12 @@ public actor Engine {
     /// Callers waiting on an evaluation that has not started yet.
     var pendingWaiterCount: Int { pendingWaiters.count }
 
-    private func enqueue(_ t: Trigger) {
+    func enqueue(_ t: Trigger) {
         if t == .pathChanged || t == .wake { networkEventSinceLastEval = true }
         merge { $0.causes.insert(Cause(t)) }
     }
 
-    private func merge(_ change: (inout Batch) -> Void) {
+    func merge(_ change: (inout Batch) -> Void) {
         var batch = pending ?? Batch()
         change(&batch)
         pending = batch
@@ -375,6 +408,8 @@ public actor Engine {
             pending = nil
             let waiters = pendingWaiters
             pendingWaiters = []
+            noteSleep()
+            if batch.causes.contains(.wake) { startSettling() }
             let networkEvent = networkEventSinceLastEval
             networkEventSinceLastEval = false
             await evaluate(batch, networkEvent: networkEvent)
@@ -390,6 +425,9 @@ public actor Engine {
         guard autoReconnect else { return }
         let vpnServers = servers.filter { if case .vpn? = $0.alternate?.rule { true } else { false } }
         guard !vpnServers.isEmpty else { return }
+        // Just awake: the VPN usually comes back within seconds. The evaluation that follows keeps an eye on it.
+        noteSleep()
+        guard !isSettling else { return }
         let snapshot = await snapshotProvider.snapshot(needsSSID: false)
         let table = mountTable.smbMounts(ownedMountPoints: Set(owned.keys))
         for s in vpnServers where !RouteDecider.vpnConnected(s, snapshot) {
@@ -405,12 +443,24 @@ public actor Engine {
     // MARK: Shared helpers
 
     struct ForcedUnmount {
+        let id: UUID
         let mountPoint: String
         /// The volume being unmounted (nil when unknown); a later mount in the same folder has another.
         let volumeID: UInt64?
         let serverID: UUID
         let share: String
+        /// Finishes once the unmount has ended and been logged.
         let task: Task<MountError?, Never>
+    }
+
+    struct KeychainRead {
+        let id: UUID
+        let account: Account
+        let hosts: [String]
+        let task: Task<Result<String?, any Error>, Never>
+        /// The server is resumed when the answer arrives.
+        var watched = false
+        var finished = false
     }
 
     /// The forced unmount already running for this very volume, if any.

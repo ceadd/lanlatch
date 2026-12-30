@@ -7,7 +7,14 @@ extension Engine {
         var mounted = 0
         var errors: [String] = []
         var deferred = false
+        /// What the rest of the work waits for (a Keychain answer, old volumes being cleared); the server is
+        /// resumed when it's done.
+        var waiting: String?
     }
+
+    static let keychainWaiting = "Waiting for Keychain access; answer the macOS prompt"
+    static let clearingVolumes = "Clearing the old volumes; your shares will be back in about a minute"
+
 
     static let keychainError = "Couldn't read the saved password from Keychain"
     static let localNetworkBlocked = "macOS is blocking Local Network access; allow LanLatch in System Settings › Privacy & Security › Local Network"
@@ -54,7 +61,8 @@ extension Engine {
         let hadMounts = lastSeen.values.contains { $0.serverID == s.id }
         let previousReach = lastReachability[s.id]
         lastReachability[s.id] = reach
-        detectEjects(server: s, table: table, reach: reach, previous: previousReach, networkEvent: plan.networkEvent)
+        detectEjects(server: s, table: table, reach: reach, previous: previousReach, networkEvent: plan.networkEvent,
+                     acts: acts)
 
         let busy = acts ? busyMountPoints(server: s, decided: decided, reach: reach, mounts: mine, resolved: resolved) : []
         var actions = Reconciler.plan(server: s, decided: decided, current: previousRoute, mounts: table,
@@ -63,9 +71,27 @@ extension Engine {
 
         guard acts else {
             remember(mine, server: s, resolved: resolved)
-            setStatus(passiveStatus(server: s, decided: decided, away: away, plan: actions, hasMounts: !mine.isEmpty),
-                      for: s.id)
+            setStatus(passiveStatus(server: s, decided: decided, away: away, plan: actions,
+                                    shown: shownRoute(decided, mounts: mine, server: s, resolved: resolved)), for: s.id)
             return
+        }
+
+        // Just awake and nothing answers yet: Wi-Fi or the VPN is probably still connecting. Forcing the volumes off
+        // now would cost open files their connection for nothing, so they get a moment first.
+        // The same goes for a server that always uses its VPN: don't move it to the main address meanwhile.
+        let vpnMayReturn = probed.knownDown.contains(.alternate) && s.alternate?.preferPrimaryIfReachable == false
+        if isSettling, decided == .none || vpnMayReturn {
+            let dead = Set(actions.compactMap { if case .unmountDead(let mountPoint) = $0 { mountPoint } else { nil } })
+            let mayReturn = mine.filter { dead.contains($0.mountPoint) }.allSatisfy { m in
+                guard let r = route(of: m, server: s, resolved: resolved) else { return false }
+                if decided != .none { return r == .alternate }
+                return Self.mayReturn(r, server: s, snapshot: snapshot, knownDown: probed.knownDown)
+            }
+            if !dead.isEmpty, mayReturn {
+                remember(mine, server: s, resolved: resolved)
+                scheduleRecheck()
+                return
+            }
         }
 
         if cleanupOnly, decided != .none {
@@ -78,12 +104,18 @@ extension Engine {
         var outcome = Outcome()
         var password: String?
         if actions.contains(where: { if case .mount = $0 { true } else { false } }) {
-            switch readPassword(for: s) {
-            case .success(let pw):
+            let read = await readPassword(for: s)
+            guard isCurrent(s.id) else { return }
+            switch read {
+            case .ready(let pw):
                 password = pw
-            case .failure:
+            case .failed, .waiting:
                 // Not an auth failure: don't latch. A refused read waits for a user action; others retry.
-                outcome.errors.append(Self.keychainError)
+                if case .waiting = read {
+                    outcome.waiting = Self.keychainWaiting
+                } else {
+                    outcome.errors.append(Self.keychainError)
+                }
                 actions.removeAll { if case .mount = $0 { true } else { false } }
             }
         }
@@ -93,9 +125,11 @@ extension Engine {
         // Say so before the remount starts. Old mounts on a vanished VPN must clear first, and macOS holds them
         // for about a minute; the result replaces this notification.
         if let previousRoute, previousRoute != .none, decided != .none, decided != previousRoute,
+           announcedSwitch[s.id] != decided,
            actions.contains(where: { if case .mount = $0 { true } else { false } }),
            !actions.contains(where: { if case .deferSwitch = $0 { true } else { false } }) {
             let planned = Set(actions.compactMap { if case .mount(let share, _) = $0 { ShareName.key(share) } else { nil } })
+            announcedSwitch[s.id] = decided
             let waits = !immediate.isEmpty || !pendingForces(server: s.id, shares: planned).isEmpty
             record(.info, s, "Switching \(s.displayName) to its \(Self.name(decided)) address…"
                    + (waits ? " (clearing the old VPN volumes first)" : ""),
@@ -105,14 +139,23 @@ extension Engine {
                       mounts: mine, password: password, immediate: immediate, outcome: &outcome)
         guard isCurrent(s.id) else { return }
 
-        if !outcome.deferred { currentRoute[s.id] = decided }
+        if outcome.waiting != nil {
+            waitingToAct.insert(s.id)
+        } else {
+            waitingToAct.remove(s.id)
+            if !outcome.deferred {
+                currentRoute[s.id] = decided
+                announcedSwitch[s.id] = nil
+            }
+        }
         logRouteTransition(server: s, from: previousRoute, to: decided, away: away, hadMounts: hadMounts,
                            outcome: outcome)
         let after = mountTable.smbMounts(ownedMountPoints: Set(owned.keys))
             .filter { route(of: $0, server: s, resolved: resolved) != nil }
         remember(after, server: s, resolved: resolved)
         setStatus(finalStatus(server: s, decided: decided, away: away, previousRoute: previousRoute,
-                              outcome: outcome, hasMounts: !after.isEmpty), for: s.id)
+                              outcome: outcome,
+                              shown: shownRoute(decided, mounts: after, server: s, resolved: resolved)), for: s.id)
     }
 
     /// Mounts one share on the decided route without touching anything else (auto-reconnect off).
@@ -144,16 +187,29 @@ extension Engine {
         if !dead.isEmpty {
             await unmountDead(dead, server: s)
             guard isCurrent(s.id) else { return }
+            if copies.contains(where: { runningForce(for: $0.mount) != nil }) {
+                waitingMounts[s.id, default: []].insert(share)
+                return
+            }
             if !stillMounted(dead).isEmpty {
                 record(.error, s, "Couldn't mount \(share): its old volume is still mounted")
                 return
             }
         }
-        if !(await waitForPendingForces(server: s, shares: [ShareName.key(share)])).isEmpty {
+        let pending = await waitForPendingForces(server: s, shares: [ShareName.key(share)])
+        if !pending.running.isEmpty {
+            waitingMounts[s.id, default: []].insert(share)
+            return
+        }
+        if !pending.failed.isEmpty {
             record(.error, s, "Couldn't mount \(share): its old volume is still mounted")
             return
         }
-        guard isCurrent(s.id), case .success(let password) = readPassword(for: s) else { return }
+        guard isCurrent(s.id) else { return }
+        let read = await readPassword(for: s)
+        guard isCurrent(s.id) else { return }
+        if case .waiting = read { waitingMounts[s.id, default: []].insert(share) }
+        guard case .ready(let password) = read else { return }
         let result = await mountShare(share, route: decided, server: s, resolved: resolved, password: password)
         if case .authFailed = result { setStatus(.authFailed, for: s.id) }
     }
@@ -190,12 +246,13 @@ extension Engine {
         func confirm(_ route: Route) -> Bool {
             mounted.contains(route) || seenOn.contains(route) || previous?.answers(route) == true
         }
-        let probe = self.probe
+        let probe = self.probe, pause = timing.probeRetryPause
         @Sendable func check(_ address: ServerAddress?, retry: Bool) async -> ProbeResult {
             guard let address else { return .unreachable }
             var result = await probe.probe(address, timeout: Engine.probeTimeout)
             var attempt = 1
             while retry && result == .unreachable && attempt < Engine.probeAttempts {
+                if pause > .zero { try? await Task.sleep(for: pause) }
                 result = await probe.probe(address, timeout: Engine.probeTimeout)
                 attempt += 1
             }
@@ -221,7 +278,7 @@ extension Engine {
     /// wake arrived since, and the route still answers now. Otherwise it was a network drop and the share
     /// stays wanted.
     private func detectEjects(server s: Server, table: [MountRecord], reach: Reachability,
-                              previous: Reachability?, networkEvent: Bool) {
+                              previous: Reachability?, networkEvent: Bool, acts: Bool) {
         let present = Set(table.map(\.mountPoint))
         for (mountPoint, mount) in owned where mount.serverID == s.id && !present.contains(mountPoint) {
             owned[mountPoint] = nil
@@ -232,6 +289,12 @@ extension Engine {
         }
         for (mountPoint, mount) in lastSeen where mount.serverID == s.id && !present.contains(mountPoint) {
             lastSeen[mountPoint] = nil
+            // LanLatch is still forcing it off, or its own slow unmount finished after all.
+            if forcing.values.contains(where: { $0.mountPoint == mountPoint }) { continue }
+            if slowUnmounts.removeValue(forKey: mountPoint) != nil {
+                record(.unmount, s, "Unmounted \(mountPoint)")
+                continue
+            }
             if !networkEvent && answers(previous, mount.route) && answers(reach, mount.route) {
                 wanted[s.id]?.userEjected(mount.share)
                 record(.info, s, "\(mount.share) was ejected; it won't be remounted automatically")
@@ -239,6 +302,8 @@ extension Engine {
                 record(.info, s, "\(mount.share) disconnected")
             }
         }
+        // Still mounted: noted again if this evaluation's try is slow too, else a later eject is the user's.
+        if acts { slowUnmounts = slowUnmounts.filter { $0.value != s.id || !present.contains($0.key) } }
     }
 
     /// Resolves the server's hosts and the raw hosts of mounts that don't match them by name, so matching can
@@ -296,14 +361,16 @@ extension Engine {
         }
         // Shares whose old copy is still mounted: mounting them again would make macOS add `Share-1` next to it.
         var blocked = Set<String>()
+        var clearing = Set<String>()
         // Dead mounts go first, so their shares can be mounted again on the decided route.
         let dead = plan.compactMap { if case .unmountDead(let mountPoint) = $0 { mountPoint } else { nil } }
-        let now = dead.filter { immediate.contains($0) }
+        let forced = Set(mounts.filter { runningForce(for: $0) != nil }.map(\.mountPoint))
+        let now = dead.filter { immediate.contains($0) || forced.contains($0) }
         if !now.isEmpty {
             await forceUnmount(now, server: s)
             guard isCurrent(s.id) else { return }
         }
-        let gentle = dead.filter { !immediate.contains($0) }
+        let gentle = dead.filter { !now.contains($0) }
         if !gentle.isEmpty {
             await unmountDead(gentle, server: s)
             guard isCurrent(s.id) else { return }
@@ -311,12 +378,21 @@ extension Engine {
         if !dead.isEmpty { blocked.formUnion(stillMounted(dead).compactMap(shareKey(of:))) }
         let planned = Set(plan.compactMap { if case .mount(let share, _) = $0 { ShareName.key(share) } else { nil } })
         if !planned.isEmpty {
-            blocked.formUnion(await waitForPendingForces(server: s, shares: planned))
+            let pending = await waitForPendingForces(server: s, shares: planned)
             guard isCurrent(s.id) else { return }
+            blocked.formUnion(pending.failed)
+            clearing = pending.running
         }
+        // Shares that stay on the old address for now, because their volume is busy or unmounts too slowly.
+        var held = Set<String>()
+        var stopUnmounting = false, stopMounting = false
         actions: for action in plan {
             switch action {
             case .unmountDead:
+                continue
+            case .mount(let share, _) where clearing.contains(ShareName.key(share)):
+                outcome.waiting = Self.clearingVolumes
+            case .mount(let share, _) where stopMounting || held.contains(ShareName.key(share)):
                 continue
             case .mount(let share, _) where blocked.contains(ShareName.key(share)):
                 let message = "Couldn't mount \(share): its old volume is still mounted; will try again"
@@ -326,8 +402,14 @@ extension Engine {
                 switch await mountShare(share, route: route, server: s, resolved: resolved, password: password) {
                 case .mounted: outcome.mounted += 1
                 case .failed(let message): outcome.errors.append(message)
+                case .timedOut(let message):
+                    // The others would each wait as long for the same server; they're tried at the next check.
+                    outcome.errors.append(message)
+                    stopMounting = true
                 case .authFailed: break actions
                 }
+            case .unmount(let mountPoint, _) where stopUnmounting:
+                if let key = shareKey(of: mountPoint) { held.insert(key) }
             case .unmount(let mountPoint, let force):
                 do throws(MountError) {
                     try await mounter.unmount(mountPoint: mountPoint, force: force)
@@ -338,19 +420,24 @@ extension Engine {
                     recordProblem(.info, s, "Files are open on \(mountPoint); it will be unmounted when they are closed")
                 } catch .busy {
                     // Route change: never force a working mount.
+                    // Shares that already left the old address are still mounted on the new one below.
                     outcome.deferred = true
                     noteDeferral(server: s, to: decided)
-                    break actions
+                    if let key = shareKey(of: mountPoint) { held.insert(key) }
+                    stopUnmounting = true
                 } catch {
                     let message = "Couldn't unmount \(mountPoint): \(Self.describe(error))"
                     outcome.errors.append(message)
                     recordProblem(.error, s, message)
-                    if let key = shareKey(of: mountPoint) { blocked.insert(key) }
+                    if let key = shareKey(of: mountPoint) { held.insert(key) }
+                    if error == .timedOut {
+                        slowUnmounts[mountPoint] = s.id
+                        stopUnmounting = true
+                    }
                 }
             case .deferSwitch:
                 outcome.deferred = true
                 noteDeferral(server: s, to: decided)
-                break actions
             }
         }
     }
@@ -361,7 +448,7 @@ extension Engine {
         return mountPoints.filter { present.contains($0) }
     }
 
-    enum MountResult { case mounted, failed(String), authFailed }
+    enum MountResult { case mounted, failed(String), timedOut(String), authFailed }
 
     /// Mounts one share, records ownership and logs. `.alreadyMounted` counts as success;
     /// `.authFailed` latches the server.
@@ -392,7 +479,7 @@ extension Engine {
         } catch {
             let message = "Couldn't mount \(share): \(Self.describe(error))"
             recordProblem(.error, s, message)
-            return .failed(message)
+            return error == .timedOut ? .timedOut(message) : .failed(message)
         }
     }
 
@@ -439,7 +526,8 @@ extension Engine {
         await forceUnmount(leftovers, server: s)
     }
 
-    /// Force-unmounts all of `mountPoints` at once (never one waiting on another), retrying a busy one once.
+    /// Force-unmounts all of `mountPoints` at once (never one waiting on another), retrying a busy one once. Waits at
+    /// most `forceWait`; what is still running then goes on in the background, so other servers aren't held up.
     func forceUnmount(_ mountPoints: [String], server s: Server) async {
         let mounter = self.mounter
         let started = ContinuousClock.now
@@ -447,15 +535,16 @@ extension Engine {
         // One forced unmount per volume: a second caller waits for the one already running. A forced unmount
         // of an earlier volume in the same folder is not this one (that is how a VPN drop right after a quick
         // reconnect used to wait out the previous drop's unmount, while Finder reported the new volumes lost).
-        var waits: [(entry: ForcedUnmount, id: UUID?)] = []
-        for mountPoint in mountPoints {
+        var waits: [UUID: ForcedUnmount] = [:]
+        for mountPoint in mountPoints.sorted() {
             let record = table.first { $0.mountPoint == mountPoint }
-            if let running = record.flatMap(runningForce(for:))
-                ?? (record == nil ? forcing.values.first(where: { $0.mountPoint == mountPoint }) : nil) {
-                waits.append((running, nil))
+            let running = record.flatMap(runningForce(for:))
+                ?? (record == nil ? forcing.values.first(where: { $0.mountPoint == mountPoint }) : nil)
+            if let running {
+                waits[running.id] = running
                 continue
             }
-            let task = Task.detached { () -> MountError? in
+            let work = Task.detached { () -> MountError? in
                 for attempt in 0..<2 {
                     do throws(MountError) {
                         try await mounter.unmount(mountPoint: mountPoint, force: true)
@@ -469,51 +558,59 @@ extension Engine {
                 return .busy
             }
             let id = UUID()
-            let entry = ForcedUnmount(mountPoint: mountPoint, volumeID: record?.volumeID, serverID: s.id,
+            let task = Task { () -> MountError? in
+                let error = await work.value
+                finishForce(id, error, server: s, started: started)
+                return error
+            }
+            let entry = ForcedUnmount(id: id, mountPoint: mountPoint, volumeID: record?.volumeID, serverID: s.id,
                                       share: record?.share ?? lastSeen[mountPoint]?.share ?? "", task: task)
             forcing[id] = entry
-            waits.append((entry, id))
+            waits[id] = entry
         }
-        var results: [(ForcedUnmount, MountError?)] = []
-        for w in waits {
-            let error = await w.entry.task.value
-            if let id = w.id {
-                forcing[id] = nil
-                results.append((w.entry, error))
-            } else if error == nil || error == .notMounted {
-                didForceUnmount(w.entry)  // logged by the caller that started it
-            }
-        }
-        for (entry, error) in results.sorted(by: { $0.0.mountPoint < $1.0.mountPoint }) {
-            let mountPoint = entry.mountPoint
-            switch error {
-            case nil:
-                didForceUnmount(entry)
-                let took = Int((ContinuousClock.now - started).components.seconds)
-                record(.unmount, s, took >= 2 ? "Force-unmounted \(mountPoint) (took \(took) s)"
-                                               : "Force-unmounted \(mountPoint)")
-            case .notMounted?:
-                didForceUnmount(entry)  // a stalled normal unmount finished after all
-            case let error?:
-                recordProblem(.error, s, "Couldn't force-unmount \(mountPoint): \(Self.describe(error))")
-            }
-        }
+        _ = await waitBriefly(for: Array(waits.values))
     }
 
-    /// Waits for forced unmounts still running for any of `shares` (e.g. started when the VPN dropped).
-    /// macOS drops such a volume from the mount table at once but keeps its folder until the unmount ends, so
-    /// mounting the share before then would name it `Share-1`. Returns the shares whose unmount failed.
-    func waitForPendingForces(server s: Server, shares: Set<String>) async -> Set<String> {
-        var failed = Set<String>()
-        for entry in pendingForces(server: s.id, shares: shares) {
-            let error = await entry.task.value
-            if error == nil || error == .notMounted {
-                didForceUnmount(entry)
-            } else {
-                failed.insert(ShareName.key(entry.share))
+    /// Logs the end of a forced unmount, and resumes its server if it was left waiting.
+    private func finishForce(_ id: UUID, _ error: MountError?, server s: Server, started: ContinuousClock.Instant) {
+        guard let entry = forcing.removeValue(forKey: id) else { return }
+        let mountPoint = entry.mountPoint
+        switch error {
+        case nil:
+            didForceUnmount(entry)
+            let took = Int((ContinuousClock.now - started).components.seconds)
+            record(.unmount, s, took >= 2 ? "Force-unmounted \(mountPoint) (took \(took) s)"
+                                           : "Force-unmounted \(mountPoint)")
+        case .notMounted?:
+            didForceUnmount(entry)  // a stalled normal unmount finished after all
+        case let error?:
+            recordProblem(.error, s, "Couldn't force-unmount \(mountPoint): \(Self.describe(error))")
+        }
+        if backgroundForces.remove(id) != nil { resume(entry.serverID) }
+    }
+
+    /// Waits up to `forceWait` for all of `entries`. Those still running then resume their server when they finish.
+    private func waitBriefly(for entries: [ForcedUnmount]) async -> (failed: [ForcedUnmount], running: [ForcedUnmount]) {
+        let deadline = ContinuousClock.now + timing.forceWait
+        var failed: [ForcedUnmount] = [], running: [ForcedUnmount] = []
+        for entry in entries {
+            if let error = await firstValue(of: entry.task, within: max(.zero, deadline - .now)) {
+                if error != nil && error != .notMounted { failed.append(entry) }
+            } else if forcing[entry.id] != nil {
+                backgroundForces.insert(entry.id)
+                running.append(entry)
             }
         }
-        return failed
+        return (failed, running)
+    }
+
+    /// Waits a moment for forced unmounts still running for any of `shares` (e.g. started when the VPN dropped).
+    /// macOS drops such a volume from the mount table at once but keeps its folder until the unmount ends, so
+    /// mounting the share before then would name it `Share-1`. Returns the shares whose unmount failed, and those
+    /// whose unmount is still running.
+    func waitForPendingForces(server s: Server, shares: Set<String>) async -> (failed: Set<String>, running: Set<String>) {
+        let result = await waitBriefly(for: pendingForces(server: s.id, shares: shares))
+        return (Set(result.failed.map { ShareName.key($0.share) }), Set(result.running.map { ShareName.key($0.share) }))
     }
 
     /// `.alreadyMounted` counts as success; adopt the existing mount as owned when it matches.
@@ -532,7 +629,7 @@ extension Engine {
 
     private func logRouteTransition(server s: Server, from previous: Route?, to decided: Route, away: Bool,
                                     hadMounts: Bool, outcome: Outcome) {
-        guard !outcome.deferred, let previous, previous != decided else { return }
+        guard !outcome.deferred, outcome.waiting == nil, let previous, previous != decided else { return }
         if decided == .none && away {
             guard hadMounts else { return }
             // A VPN is mentioned only for a server that has one.
@@ -556,58 +653,112 @@ extension Engine {
     // MARK: Status
 
     private func finalStatus(server s: Server, decided: Route, away: Bool, previousRoute: Route?, outcome: Outcome,
-                             hasMounts: Bool) -> ServerStatus {
+                             shown: Route?) -> ServerStatus {
         if authLatched.contains(s.id) { return .authFailed }
         if outcome.deferred {
             let from = previousRoute.flatMap { $0 == .none ? nil : $0 } ?? (decided == .primary ? .alternate : .primary)
             return .switchingPending(from: from, to: decided)
         }
         if decided == .none { return away ? .away : .waitingForNetwork }
+        if let waiting = outcome.waiting { return .error(waiting) }
         if let error = outcome.errors.last { return .error(error) }
-        return hasMounts ? .connected(decided) : .idle
+        return shown.map { .connected($0) } ?? .idle
+    }
+
+    /// The route to show as connected: the decided one, unless every mount sits on the other (Finder's own mounts
+    /// are left where they are). Nil without mounts.
+    private func shownRoute(_ decided: Route, mounts: [MountRecord], server s: Server,
+                            resolved: [String: Set<String>]) -> Route? {
+        let routes = Set(mounts.compactMap { route(of: $0, server: s, resolved: resolved) })
+        return routes.contains(decided) ? decided : routes.first
+    }
+
+    /// Whether a route that doesn't answer right after a wake may simply not be back yet: there is no network at
+    /// all, the rules allow the route here, or its VPN isn't connected again. Not on another Wi-Fi network, where the
+    /// main address can't answer.
+    static func mayReturn(_ route: Route, server s: Server, snapshot: NetworkSnapshot, knownDown: Set<Route>) -> Bool {
+        (!snapshot.onWiFi && !snapshot.wired) || knownDown.contains(route)
+            || RouteDecider.allowed(server: s, snapshot: snapshot).contains(route)
     }
 
     /// Status when no actions may run (auto-reconnect off, or a refresh).
     private func passiveStatus(server s: Server, decided: Route, away: Bool, plan: [ReconcileAction],
-                               hasMounts: Bool) -> ServerStatus {
+                               shown: Route?) -> ServerStatus {
         if authLatched.contains(s.id) { return .authFailed }
         if decided == .none { return away ? .away : .waitingForNetwork }
-        if plan.isEmpty { return hasMounts ? .connected(decided) : .idle }
+        if plan.isEmpty { return shown.map { .connected($0) } ?? .idle }
         if !autoReconnect { return .paused }
         return statuses[s.id] ?? .idle
     }
 
-    /// The Keychain password for a user account (nil for guest), saved under the primary address or, failing
-    /// that, the alternate (e.g. after an address edit or a login saved by Finder under the other name).
-    /// A Keychain error is a failure, never nil.
-    private func lookUpPassword(for s: Server) -> Result<String?, Error> {
-        guard case .user(let name) = s.account else { return .success(nil) }
-        let hosts = [s.primary.host] + (s.alternate.map { [$0.address.host] } ?? [])
-        return Result {
-            for host in hosts {
-                if let pw = try credentials.password(host: host, account: name) { return pw }
-            }
-            return nil
-        }
+    enum PasswordRead {
+        /// Nil for a guest, or when nothing is saved.
+        case ready(String?)
+        case failed
+        /// macOS is asking the user; the server is resumed when they answer.
+        case waiting
     }
 
-    struct KeychainBackOff: Error {}
+    /// Statuses for "macOS can't show its prompt now" (asleep, locked): tried again at the next check.
+    static let keychainCannotAsk: Set<OSStatus> = [errSecInteractionNotAllowed, errSecInteractionRequired, errSecInDarkWake]
 
-    /// `lookUpPassword` with logging and the back-off: a refused read (auth failed, user canceled, or not
-    /// allowed without UI) is logged once and not retried until a user action clears `keychainRefused`.
-    private func readPassword(for s: Server) -> Result<String?, Error> {
-        if keychainRefused.contains(s.id) { return .failure(KeychainBackOff()) }
-        let result = lookUpPassword(for: s)
-        if case .failure(let error) = result {
-            if case .unexpectedStatus(let status)? = error as? CredentialStoreError,
-               [errSecAuthFailed, errSecInteractionNotAllowed, errSecUserCanceled].contains(status) {
-                keychainRefused.insert(s.id)
-                record(.error, s, "\(Self.keychainError); LanLatch won't ask again until you reconnect or mount")
-            } else {
-                recordProblem(.error, s, Self.keychainError)
-            }
+    /// The Keychain password for a user account, saved under the primary address or, failing that, the alternate
+    /// (e.g. after an address edit or a login saved by Finder under the other name). Read off the engine, because an
+    /// unanswered prompt blocks the call for as long as it is open. A refused read (auth failed or user canceled) is
+    /// logged once and not retried until a user action clears `keychainRefused`.
+    private func readPassword(for s: Server) async -> PasswordRead {
+        guard case .user(let name) = s.account else { return .ready(nil) }
+        if keychainRefused.contains(s.id) { return .failed }
+        let hosts = [s.primary.host] + (s.alternate.map { [$0.address.host] } ?? [])
+        let read: KeychainRead
+        if let running = keychainReads[s.id], running.account == s.account, running.hosts == hosts {
+            read = running
+        } else {
+            let credentials = self.credentials
+            read = KeychainRead(id: UUID(), account: s.account, hosts: hosts, task: Task.detached {
+                await KeychainWork.run {
+                    Result {
+                        for host in hosts {
+                            if let pw = try credentials.password(host: host, account: name) { return pw }
+                        }
+                        return nil
+                    }
+                }
+            })
+            keychainReads[s.id] = read
         }
-        return result
+        guard let result = await firstValue(of: read.task, within: timing.keychainWait) else {
+            if keychainReads[s.id]?.id == read.id, !read.watched {
+                keychainReads[s.id]?.watched = true
+                record(.info, s, Self.keychainWaiting)
+                Task {
+                    _ = await read.task.value
+                    guard keychainReads[s.id]?.id == read.id else { return }
+                    keychainReads[s.id]?.finished = true
+                    resume(s.id)
+                }
+            }
+            return .waiting
+        }
+        if keychainReads[s.id]?.id == read.id { keychainReads[s.id] = nil }
+        switch result {
+        case .success(let password):
+            return .ready(password)
+        case .failure(let error):
+            guard case .unexpectedStatus(let status)? = error as? CredentialStoreError else {
+                recordProblem(.error, s, Self.keychainError)
+                return .failed
+            }
+            if [errSecAuthFailed, errSecUserCanceled].contains(status) {
+                keychainRefused.insert(s.id)
+                record(.error, s, "\(Self.keychainError) (error \(status)); LanLatch won't ask again until you reconnect or mount")
+            } else if Self.keychainCannotAsk.contains(status) {
+                recordProblem(.error, s, "macOS can't ask for Keychain access right now (error \(status)); will try again")
+            } else {
+                recordProblem(.error, s, "\(Self.keychainError) (error \(status))")
+            }
+            return .failed
+        }
     }
 
     /// A user-readable problem when a saved address (e.g. from an older version or a hand-edited file) isn't

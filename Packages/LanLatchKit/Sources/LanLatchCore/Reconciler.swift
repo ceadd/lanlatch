@@ -46,7 +46,11 @@ public enum Reconciler {
         let otherRoute: Route = decided == .primary ? .alternate : .primary
         let movers = live.filter { $0.route == otherRoute && $0.mount.ownedByLanLatch }.map(\.mount)
         if movers.contains(where: { busyMountPoints.contains($0.mountPoint) }) {
-            return deadActions + [.deferSwitch(reason: "files open")]
+            // The switch waits, but a share that isn't mounted anywhere needn't: it goes to the new address now.
+            let mounted = Set(live.map { ShareName.key($0.mount.share) })
+            return deadActions + server.shares
+                .filter { wanted.contains($0.name) && !mounted.contains(ShareName.key($0.name)) }
+                .map { .mount(share: $0.name, route: decided) } + [.deferSwitch(reason: "files open")]
         }
 
         // Share names are case-insensitive: Finder's `media` is LanLatch's `Media`.

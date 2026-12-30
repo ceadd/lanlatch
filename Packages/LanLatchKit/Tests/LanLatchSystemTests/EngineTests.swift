@@ -62,6 +62,9 @@ private final class FakeMounter: Mounting, @unchecked Sendable {
     private var _hostErrors: [String: MountError] = [:]
     private var _delay: (clock: TestClock, duration: Duration)?
     private var _busyOnNonForce = false
+    private var _refuseUnmount: Set<String> = []
+    /// A normal unmount of these finds them busy although `isBusy` saw nothing.
+    func setRefuseUnmount(_ s: Set<String>) { lock.withLock { _refuseUnmount = s } }
     private var _hangOnNonForce = false
     private var _holdForce = false
     private var _vanishOnForce = false
@@ -110,7 +113,7 @@ private final class FakeMounter: Mounting, @unchecked Sendable {
     func unmount(mountPoint: String, force: Bool) async throws(MountError) {
         let (busy, hang, error, vanish) = lock.withLock {
             _calls.append(.unmount(mountPoint, force: force))
-            return (_busyOnNonForce && !force, _hangOnNonForce && !force, force ? _forceError : _nonForceError,
+            return ((_busyOnNonForce || _refuseUnmount.contains(mountPoint)) && !force, _hangOnNonForce && !force, force ? _forceError : _nonForceError,
                     force && _vanishOnForce)
         }
         if vanish { table.vanish(mountPoint: mountPoint) }
@@ -218,6 +221,34 @@ private func first<T: Sendable>(_ stream: AsyncStream<T>, where match: @escaping
     }
 }
 
+/// Awake and asleep time under the test's control.
+private final class FakeTime: @unchecked Sendable {
+    private let lock = NSLock()
+    private var awake: Duration = .zero, asleep: Duration = .zero
+    func sleep(_ d: Duration) { lock.withLock { asleep += d } }
+    func stayAwake(_ d: Duration) { lock.withLock { awake += d } }
+    var source: AwakeTime {
+        AwakeTime(awake: { self.lock.withLock { self.awake } }, asleep: { self.lock.withLock { self.asleep } })
+    }
+}
+
+/// A Keychain whose prompt stays open until `answer`.
+private final class PromptingCredentials: CredentialStoring, @unchecked Sendable {
+    private let lock = NSCondition()
+    private var result: Result<String?, CredentialStoreError>?
+    private var _reads = 0
+    var reads: Int { lock.withLock { _reads } }
+    func answer(_ r: Result<String?, CredentialStoreError>) { lock.withLock { result = r; lock.broadcast() } }
+    func password(host: String, account: String) throws -> String? {
+        lock.lock(); defer { lock.unlock() }
+        _reads += 1
+        while result == nil { lock.wait() }
+        return try result!.get()
+    }
+    func setPassword(_ pw: String, host: String, account: String) throws {}
+    func deletePassword(host: String, account: String) throws {}
+}
+
 // MARK: - Harness
 
 private let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("LanLatchEngineTests-\(UUID().uuidString)")
@@ -232,7 +263,8 @@ private struct Harness {
     let logURL: URL
 
     init(servers: [Server], reachable: Set<String>, credentials: any CredentialStoring = InMemoryCredentialStore(),
-         rawStore: Data? = nil, logURL: URL? = nil, resolver: FakeResolver = FakeResolver()) throws {
+         rawStore: Data? = nil, logURL: URL? = nil, resolver: FakeResolver = FakeResolver(),
+         time: AwakeTime = FakeTime().source, timing: EngineTiming? = nil) throws {
         let dir = tempRoot.appendingPathComponent(UUID().uuidString)
         let store = ServerStore(fileURL: dir.appendingPathComponent("servers.json"))
         try store.save(servers)
@@ -245,7 +277,21 @@ private struct Harness {
         self.logURL = logURL ?? dir.appendingPathComponent("activity.json")
         engine = Engine(store: store, credentials: credentials, probe: probe, mounts: table, mounter: mounter,
                         snapshot: snapshot, triggers: ManualTriggers(), clock: clock,
-                        resolver: resolver, activityLogURL: self.logURL)
+                        resolver: resolver, activityLogURL: self.logURL,
+                        timing: timing ?? Self.patient, time: time)
+    }
+
+    /// No pauses, and waits long enough for a test to control when things finish.
+    static let patient = timing(keychain: .seconds(60), force: .seconds(60))
+    /// Gives up waiting almost at once.
+    static let brief = timing(keychain: .milliseconds(50), force: .milliseconds(50))
+
+    private static func timing(keychain: Duration, force: Duration) -> EngineTiming {
+        var t = EngineTiming()
+        t.probeRetryPause = .zero
+        t.keychainWait = keychain
+        t.forceWait = force
+        return t
     }
 }
 
@@ -890,12 +936,12 @@ struct EngineTests {
         await h.engine.handle(.launch)
         #expect(h.mounter.mountCalls.isEmpty)
         let errors = await h.engine.activityEntries().filter { $0.kind == .error }
-        #expect(errors.contains { $0.message == "Couldn't read the saved password from Keychain" })
+        #expect(errors.contains { $0.message.hasPrefix("Couldn't read the saved password from Keychain") })
         #expect(await h.engine.currentStatus()[serverID] != .authFailed)
         let reads = credentials.reads
         await h.engine.handle(.healthCheck)
         #expect(credentials.reads > reads)  // not latched: tried again
-        let again = await h.engine.activityEntries().filter { $0.message == "Couldn't read the saved password from Keychain" }
+        let again = await h.engine.activityEntries().filter { $0.message.hasPrefix("Couldn't read the saved password from Keychain") }
         #expect(again.count == 1)  // but logged once
     }
 
@@ -909,7 +955,7 @@ struct EngineTests {
         #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("servers.json").path))
     }
 
-    @Test(arguments: [errSecUserCanceled, errSecAuthFailed, errSecInteractionNotAllowed])
+    @Test(arguments: [errSecUserCanceled, errSecAuthFailed])
     func refusedKeychainReadBacksOffUntilUserAction(_ status: OSStatus) async throws {
         let creds = RefusingCredentials(status: status)
         let h = try Harness(servers: [nas(account: .user(name: "alice"))], reachable: ["nas"], credentials: creds)
@@ -1381,5 +1427,247 @@ extension EngineTests {
         #expect(h.table.shares.isEmpty)
         #expect(h.mounter.mountCalls == ["smb://nas/B"])
         #expect(await h.engine.currentStatus()[serverID] == .authFailed)
+    }
+}
+
+// MARK: - Waking up, slow answers, restarts
+
+struct EngineStabilityTests {
+    private let vpnOnly = nas(alternate: vpnAlternate)
+
+    @Test func nothingIsUnmountedWhileTheNetworkReturnsAfterAWake() async throws {
+        let time = FakeTime()
+        let h = try Harness(servers: [nas()], reachable: ["nas"], time: time.source)
+        await h.engine.handle(.launch)
+        time.sleep(.seconds(600))
+        h.probe.set([])
+        await h.engine.handle(.healthCheck)  // the overdue minute check, before the wake notification
+        #expect(h.mounter.unmountCalls.isEmpty)
+        #expect(await h.engine.currentStatus()[serverID] == .connected(.primary))
+
+        // It looks again by itself, and carries on when the server answers.
+        #expect(await eventually { h.clock.activeSleepers == 1 })
+        h.probe.set(["nas"])
+        h.clock.advance(by: .seconds(2))
+        await h.engine.handle(.wake)
+        #expect(h.mounter.unmountCalls.isEmpty && h.mounter.mountCalls.count == 2)
+        #expect(await h.engine.activityEntries().allSatisfy { $0.notification != .lost })
+    }
+
+    @Test func mountsStillDeadAfterTheWakeGraceAreCleared() async throws {
+        let time = FakeTime()
+        let h = try Harness(servers: [nas()], reachable: ["nas"], time: time.source)
+        await h.engine.handle(.launch)
+        time.sleep(.seconds(600))
+        h.probe.set([])
+        await h.engine.handle(.healthCheck)
+        #expect(h.mounter.unmountCalls.isEmpty)
+        time.stayAwake(.seconds(31))
+        await h.engine.handle(.healthCheck)
+        #expect(h.mounter.unmountCalls.count == 2)
+        #expect(await h.engine.currentStatus()[serverID] == .waitingForNetwork)
+    }
+
+    @Test func wakingOnAnotherWiFiClearsTheMainAddressAtOnce() async throws {
+        let time = FakeTime()
+        var s = nas()
+        s.homeWiFi = ["Home"]
+        let h = try Harness(servers: [s], reachable: ["nas"], time: time.source)
+        h.snapshot.setSSID("Home")
+        await h.engine.handle(.launch)
+        time.sleep(.seconds(600))
+        h.snapshot.setSSID("Friend")
+        h.probe.set([])
+        await h.engine.handle(.healthCheck)
+        #expect(h.mounter.unmountCalls.count == 2)
+    }
+
+    @Test func vpnGetsTimeToReconnectAfterAWake() async throws {
+        let time = FakeTime()
+        let h = try Harness(servers: [nas(alternate: vpnAlternateNoPrefer)], reachable: ["nas", "100.1.2.3"], time: time.source)
+        h.snapshot.setVPN(true)
+        await h.engine.handle(.launch)
+        time.sleep(.seconds(600))
+        h.snapshot.setVPN(false)
+        await h.engine.clearVanishedVPNMounts()
+        await h.engine.handle(.pathChanged)
+        #expect(h.mounter.unmountCalls.isEmpty)
+        h.snapshot.setVPN(true)
+        await h.engine.handle(.pathChanged)
+        #expect(h.mounter.unmountCalls.isEmpty && h.mounter.mountCalls.count == 2)
+
+        // Awake for a while: a VPN that goes away is cleared at once again.
+        time.stayAwake(.seconds(31))
+        h.snapshot.setVPN(false)
+        await h.engine.clearVanishedVPNMounts()
+        #expect(await eventually { h.mounter.unmountCalls.count == 2 })
+    }
+
+    @Test func shareDroppedDuringSleepIsMountedAgain() async throws {
+        let time = FakeTime()
+        let h = try Harness(servers: [nas()], reachable: ["nas"], time: time.source)
+        await h.engine.handle(.launch)
+        time.sleep(.seconds(600))
+        h.table.remove(mountPoint: "/Volumes/A")
+        await h.engine.handle(.healthCheck)
+        #expect(h.table.shares.sorted() == ["A", "B"])
+    }
+
+    @Test func slowUnmountIsNotTakenForAnEject() async throws {
+        let h = try Harness(servers: [nas(alternate: vpnAlternateNoPrefer)], reachable: ["nas", "100.1.2.3"])
+        await h.engine.handle(.launch)
+        h.snapshot.setVPN(true)
+        h.mounter.setNonForceError(.timedOut)
+        await h.engine.handle(.pathChanged)
+        #expect(h.mounter.unmountCalls.count == 1)  // the second would wait just as long
+        h.mounter.setNonForceError(nil)
+        h.table.remove(mountPoint: "/Volumes/A")
+        await h.engine.handle(.healthCheck)
+        #expect(await h.engine.wantedShares()[serverID] == ["A", "B"])
+        #expect(h.table.smbMounts(ownedMountPoints: []).map(\.host) == ["100.1.2.3", "100.1.2.3"])
+    }
+
+    // MARK: Keychain
+
+    private func withPrompt() async throws -> (Harness, PromptingCredentials) {
+        let guest = Server(id: UUID(), displayName: "Guest NAS", primary: ServerAddress(host: "nas2"), alternate: nil,
+                           account: .guest, shares: [Share(name: "G", mountAtLaunch: true)])
+        let c = PromptingCredentials()
+        let h = try Harness(servers: [nas(account: .user(name: "alice")), guest], reachable: ["nas", "nas2"],
+                            credentials: c, timing: Harness.brief)
+        await h.engine.handle(.launch)
+        return (h, c)
+    }
+
+    @Test func openKeychainPromptHoldsUpNothingElse() async throws {
+        let (h, c) = try await withPrompt()
+        #expect(h.table.shares == ["G"])
+        #expect(await h.engine.currentStatus()[serverID] == .error(Engine.keychainWaiting))
+        await h.engine.handle(.healthCheck)
+        #expect(c.reads == 1)  // never a second prompt
+        c.answer(.success("pw"))
+        #expect(await eventually { h.table.shares.sorted() == ["A", "B", "G"] })
+        #expect(await eventually { await h.engine.currentStatus()[serverID] == .connected(.primary) })
+        #expect(c.reads == 1)  // "Allow" (once) was enough
+        #expect(await h.engine.keychainReads.isEmpty)
+    }
+
+    @Test func deniedKeychainPromptIsNotShownAgain() async throws {
+        let (h, c) = try await withPrompt()
+        c.answer(.failure(.unexpectedStatus(errSecUserCanceled)))
+        #expect(await eventually { await h.engine.currentStatus()[serverID] == .error(Engine.keychainError) })
+        await h.engine.handle(.healthCheck)
+        #expect(c.reads == 1)
+    }
+
+    @Test func shareMountedByHandArrivesAfterThePrompt() async throws {
+        let c = PromptingCredentials()
+        let h = try Harness(servers: [nas(account: .user(name: "alice"))], reachable: ["nas"], credentials: c,
+                            timing: Harness.brief)
+        await h.engine.setAutoReconnect(false)
+        await h.engine.userMount(serverID: serverID, share: "A")
+        #expect(h.table.shares.isEmpty)
+        c.answer(.success("pw"))
+        #expect(await eventually { h.table.shares == ["A"] })
+    }
+
+    @Test(arguments: [errSecInteractionNotAllowed, errSecInteractionRequired, errSecInDarkWake])
+    func keychainThatCannotAskNowIsTriedAgain(_ status: OSStatus) async throws {
+        let c = RefusingCredentials(status: status)
+        let h = try Harness(servers: [nas(account: .user(name: "alice"))], reachable: ["nas"], credentials: c)
+        await h.engine.handle(.launch)
+        await h.engine.handle(.healthCheck)
+        #expect(c.reads == 2)
+        let logged = await h.engine.activityEntries().filter { $0.message.contains("Keychain") }
+        #expect(logged.count == 1 && logged[0].message.contains("\(status)"))
+    }
+
+    // MARK: One server's trouble
+
+    @Test func stuckForcedUnmountHoldsUpNeitherOthersNorTheRemount() async throws {
+        let other = Server(id: UUID(), displayName: "Other", primary: ServerAddress(host: "nas2"), alternate: nil,
+                           account: .guest, shares: [Share(name: "G", mountAtLaunch: false)])
+        let h = try Harness(servers: [nas(alternate: vpnAlternateNoPrefer), other], reachable: ["nas", "100.1.2.3", "nas2"],
+                            timing: Harness.brief)
+        h.snapshot.setVPN(true)
+        await h.engine.handle(.launch)
+        h.mounter.setVanishOnForce(true)
+        h.mounter.setHoldForce(true)
+        h.snapshot.setVPN(false)
+        await h.engine.handle(.pathChanged)
+        #expect(await h.engine.currentStatus()[serverID] == .error(Engine.clearingVolumes))
+        await h.engine.userMount(serverID: other.id, share: "G")
+        #expect(h.table.shares == ["G"])
+        await h.engine.handle(.healthCheck)
+        #expect(h.mounter.unmountCalls.count == 2)
+
+        // macOS lets go: the shares come back by themselves, under their plain names.
+        h.mounter.setHoldForce(false)
+        #expect(await eventually { h.table.shares.sorted() == ["A", "B", "G"] })
+        #expect(Set(h.table.smbMounts(ownedMountPoints: []).map(\.mountPoint)) == ["/Volumes/A", "/Volumes/B", "/Volumes/G"])
+        #expect(await eventually { await h.engine.currentStatus()[serverID] == .connected(.primary) })
+        let notes = await h.engine.activityEntries().compactMap(\.notification)
+        #expect(notes == [.switchingAfterVPN, .switched])
+    }
+
+    @Test func onlyOneMountWaitsOutItsTimeLimit() async throws {
+        let h = try Harness(servers: [nas()], reachable: ["nas"])
+        h.mounter.setMountError(.timedOut)
+        await h.engine.handle(.launch)
+        #expect(h.mounter.mountCalls == ["smb://nas/A"])
+        h.mounter.setMountError(nil)
+        await h.engine.handle(.healthCheck)
+        #expect(h.table.shares.sorted() == ["A", "B"])
+    }
+
+    @Test func shareFoundBusyLateLeavesNoOtherShareUnmounted() async throws {
+        let h = try Harness(servers: [nas(alternate: vpnAlternateNoPrefer)], reachable: ["nas", "100.1.2.3"])
+        await h.engine.handle(.launch)
+        h.snapshot.setVPN(true)
+        h.mounter.setRefuseUnmount(["/Volumes/B"])
+        await h.engine.handle(.pathChanged)
+        #expect(h.table.shares.sorted() == ["A", "B"])
+        #expect(await h.engine.currentStatus()[serverID] == .switchingPending(from: .primary, to: .alternate))
+        #expect(!h.mounter.unmountCalls.contains(.unmount("/Volumes/B", force: true)))
+        h.mounter.setRefuseUnmount([])
+        await h.engine.handle(.healthCheck)
+        #expect(await h.engine.currentStatus()[serverID] == .connected(.alternate))
+    }
+
+    // MARK: Restart
+
+    /// A second engine on the same files and mounts, as after an update.
+    private func relaunch(_ h: Harness) -> Engine {
+        let dir = h.logURL.deletingLastPathComponent()
+        return Engine(store: ServerStore(fileURL: dir.appendingPathComponent("servers.json")),
+                      credentials: InMemoryCredentialStore(), probe: h.probe, mounts: h.table, mounter: h.mounter,
+                      snapshot: h.snapshot, triggers: ManualTriggers(), clock: h.clock, resolver: FakeResolver(),
+                      activityLogURL: h.logURL, timing: Harness.patient, time: FakeTime().source)
+    }
+
+    @Test func mountsAreStillOwnAfterARestart() async throws {
+        let h = try Harness(servers: [vpnOnly], reachable: ["100.1.2.3"])
+        h.snapshot.setVPN(true)
+        await h.engine.handle(.launch)
+        h.probe.set(["nas", "100.1.2.3"])  // home again, VPN still on
+        let next = relaunch(h)
+        await next.handle(.launch)
+        #expect(h.table.smbMounts(ownedMountPoints: []).map(\.host) == ["nas", "nas"])
+        #expect(await next.currentStatus()[serverID] == .connected(.primary))
+    }
+
+    @Test func finderMountInTheSameFolderIsNotTakenOver() async throws {
+        let h = try Harness(servers: [vpnOnly], reachable: ["100.1.2.3"])
+        h.snapshot.setVPN(true)
+        await h.engine.handle(.launch)
+        for share in ["A", "B"] {  // ejected and mounted again in Finder while LanLatch wasn't running
+            h.table.remove(mountPoint: "/Volumes/\(share)")
+            _ = h.table.add(host: "100.1.2.3", share: share)
+        }
+        h.probe.set(["nas", "100.1.2.3"])
+        let next = relaunch(h)
+        await next.handle(.launch)
+        #expect(h.mounter.unmountCalls.isEmpty)
+        #expect(await next.currentStatus()[serverID] == .connected(.alternate))  // where they really are
     }
 }

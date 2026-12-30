@@ -141,4 +141,9 @@ import Testing
                            reach: Reachability(primary: true, alternate: true))
         #expect(actions == [.deferSwitch(reason: "files open")])
     }
+
+    @Test func missingShareMountsWhileABusyOneDefersTheSwitch() {
+        let actions = plan(.primary, [m("100.1.2.3", "A")], busy: ["/Volumes/A"])
+        #expect(actions == [.mount(share: "B", route: .primary), .deferSwitch(reason: "files open")])
+    }
 }

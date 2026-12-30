@@ -23,6 +23,7 @@ struct ServerDetailView: View {
     @State private var refreshError: String?
     @State private var confirmDelete = false
     @State private var loaded = false
+    @State private var credentialTask: Task<Void, Never>?
 
     private var server: Server? { model.servers.first { $0.id == serverID } }
     private let credentials = KeychainCredentialStore()
@@ -231,73 +232,90 @@ struct ServerDetailView: View {
     }
 
     private func commitAddress() {
-        guard var s = server else { return }
+        guard let s = server else { return }
         switch AddressParser.parse(addressText) {
         case .failure(let error):
             addressError = AlternateRouteSection.message(for: error)
         case .success(let parsed):
             addressError = nil
-            guard parsed.address != s.primary else { addressText = s.primary.displayString; return }
-            let old = s
-            s.primary = parsed.address
-            copyPasswordIfNeeded(from: old, to: s)
-            model.save(s)
-            addressText = s.primary.displayString
-            refreshSavedPasswordFlag(s)
+            addressText = parsed.address.displayString
+            guard parsed.address != s.primary else { return }
+            inOrder { await change { $0.primary = parsed.address } }
         }
     }
 
     private func commitAccount() {
-        guard var s = server else { return }
-        let old = s
-        switch accountKind {
-        case .guest:
-            guard s.account != .guest else { return }
-            s.account = .guest
-        case .user:
-            let name = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty, s.account != .user(name: name) else { return }
-            s.account = .user(name: name)
+        guard let account = typedAccount else { return }
+        inOrder { await change { $0.account = account } }
+    }
+
+    /// The account as chosen and typed; nil while a registered user has no name.
+    private var typedAccount: Account? {
+        guard accountKind == .user else { return .guest }
+        let name = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : .user(name: name)
+    }
+
+    /// Runs changes that use the Keychain one after another. macOS may ask the user first, and the window must keep
+    /// working while it does.
+    private func inOrder(_ work: @escaping @MainActor () async -> Void) {
+        let previous = credentialTask
+        credentialTask = Task {
+            await previous?.value
+            await work()
         }
-        copyPasswordIfNeeded(from: old, to: s)
-        model.save(s)
-        refreshSavedPasswordFlag(s)
+    }
+
+    /// Changes the server's address or account. The password is copied first, so the engine finds it.
+    private func change(_ edit: (inout Server) -> Void) async {
+        guard let old = server else { return }
+        var new = old
+        edit(&new)
+        guard new != old else { return }
+        await copyPasswordIfNeeded(from: old, to: new)
+        // Other settings may have changed while macOS was asking.
+        guard var current = server else { return }
+        edit(&current)
+        model.save(current)
+        refreshSavedPasswordFlag(current)
     }
 
     /// When the host or user name changes, copy the saved password to the new Keychain item. The old item stays.
-    private func copyPasswordIfNeeded(from old: Server, to new: Server) {
+    private func copyPasswordIfNeeded(from old: Server, to new: Server) async {
         guard case .user(let oldName) = old.account, case .user(let newName) = new.account,
-              old.primary.host != new.primary.host || oldName != newName,
-              let pw = (try? credentials.password(host: old.primary.host, account: oldName)) ?? nil,
-              ((try? credentials.password(host: new.primary.host, account: newName)) ?? nil) == nil else { return }
-        do {
-            try credentials.setPassword(pw, host: new.primary.host, account: newName)
-            credentialError = nil
-        } catch {
-            credentialError = "Couldn't save the password to Keychain"
+              old.primary.host != new.primary.host || oldName != newName else { return }
+        let credentials = self.credentials
+        let from = old.primary.host, to = new.primary.host
+        let saved = await KeychainWork.run { () -> Bool in
+            guard let pw = (try? credentials.password(host: from, account: oldName)) ?? nil,
+                  ((try? credentials.password(host: to, account: newName)) ?? nil) == nil else { return true }
+            return (try? credentials.setPassword(pw, host: to, account: newName)) != nil
         }
+        credentialError = saved ? nil : "Couldn't save the password to Keychain"
     }
 
     private func commitPassword() {
         guard !password.isEmpty else { return }
+        let typed = password
+        password = ""
         // Save the typed account name first so the password goes under the right Keychain account.
-        commitAccount()
-        guard let s = server, case .user(let name) = s.account else {
-            password = ""
+        guard let account = typedAccount, case .user(let name) = account else {
             credentialError = "Enter a name before the password."
             return
         }
-        defer { password = "" }
-        do {
-            try credentials.setPassword(password, host: s.primary.host, account: name)
-            credentialError = nil
-            credentialNote = "Saved in Keychain."
+        inOrder {
+            await change { $0.account = account }
+            guard let host = server?.primary.host else { return }
+            let credentials = self.credentials
+            let saved = await KeychainWork.run {
+                (try? credentials.setPassword(typed, host: host, account: name)) != nil
+            }
+            credentialError = saved ? nil : "Couldn't save the password to Keychain"
+            credentialNote = saved ? "Saved in Keychain." : nil
+            guard saved, let s = server else { return }
             hasSavedPassword = true
             model.save(s)
             model.reconnect()
-        } catch {
-            credentialNote = nil
-            credentialError = "Couldn't save the password to Keychain"
         }
     }
 
@@ -328,8 +346,9 @@ struct ServerDetailView: View {
         let addresses = [server.primary] + (server.alternate.map { [$0.address] } ?? [])
         var pw: String?
         if case .user(let name) = server.account {
-            for address in addresses where pw == nil {
-                pw = (try? credentials.password(host: address.host, account: name)) ?? nil
+            let credentials = self.credentials
+            pw = await KeychainWork.run {
+                addresses.lazy.compactMap { (try? credentials.password(host: $0.host, account: name)) ?? nil }.first
             }
         }
         var result: Result<[String], ShareListError> = .failure(.unreachable)
